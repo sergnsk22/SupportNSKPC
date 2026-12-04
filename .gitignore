@@ -1,0 +1,32 @@
+# Секреты — никогда не коммитить
+update_signing_key.pem
+update_signing_key*.pem
+*.key
+*.pfx
+*.p12
+.env
+support.ini
+computer_info.json
+
+# Результаты сборки
+build/
+dist/
+signed/
+*.exe
+*.o
+*.d
+*.zip
+*.tar.gz
+
+# Логи и локальные данные программы
+*.log
+settings.dat
+tickets.local
+last_send.txt
+proxy_backup.txt
+
+# Редакторы / ОС
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

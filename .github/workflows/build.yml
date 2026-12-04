@@ -1,0 +1,127 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# actions: read и contents: read нужны SignPath; contents: write — только чтобы создать черновик релиза.
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  build:
+    # SignPath для open source проверяет, что все шаги шли на GitHub-hosted раннерах.
+    runs-on: ubuntu-latest
+    env:
+      IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 (i686)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-i686-win32 mingw-w64-i686-dev binutils-mingw-w64-i686
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "$IS_RELEASE" = "true" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="$(sed -n 's/^VERSION ?= *//p' Makefile | head -n1)"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Version: $V"
+
+      - name: Guard - no private keys in the repository
+        run: |
+          # third_party исключён: в коде Mbed TLS (pkparse.c) строка-заголовок PEM встречается как константа
+          if grep -rIl --exclude-dir=.git --exclude-dir=third_party -E 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' . ; then
+            echo "::error::В репозитории найден закрытый ключ"; exit 1
+          fi
+
+      - name: Guard - release requires update public key and client key
+        if: env.IS_RELEASE == 'true'
+        env:
+          APP_KEY: ${{ secrets.APP_KEY }}
+        run: |
+          if grep -q 'UPDATE_PUBKEY_PEM ""' src/update_pubkey.h; then
+            echo "::error::src/update_pubkey.h пустой: релиз без проверки подписи обновлений запрещён"; exit 1
+          fi
+          if [ -z "$APP_KEY" ]; then
+            echo "::error::Не задан секрет APP_KEY"; exit 1
+          fi
+
+      - name: Build SupportNSKPC.exe
+        env:
+          APP_KEY: ${{ secrets.APP_KEY }}
+          APP_SERVER: ${{ vars.APP_SERVER }}
+        run: |
+          KEY="${APP_KEY:-ci-build-no-key}"
+          # ключ подставляется в -D'"..."': допускаем только безопасные символы
+          if ! printf '%s' "$KEY" | grep -Eq '^[A-Za-z0-9_.-]+$'; then
+            echo "::error::APP_KEY должен состоять из букв, цифр и символов _ . -"; exit 1
+          fi
+          ARGS=()
+          if [ -n "$APP_SERVER" ]; then
+            # необязательная переменная репозитория APP_SERVER (по умолчанию в Makefile — https://154pk.ru)
+            if ! printf '%s' "$APP_SERVER" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+              echo "::error::APP_SERVER должен быть вида https://example.org (без слэша в конце и пути)"; exit 1
+            fi
+            ARGS+=("APP_SERVER=$APP_SERVER")
+          fi
+          make APP_KEY="$KEY" VERSION="${{ steps.ver.outputs.version }}" "${ARGS[@]}"
+          ls -l build/SupportNSKPC.exe
+          sha256sum build/SupportNSKPC.exe
+
+      - name: Upload unsigned artifact
+        id: upload-unsigned
+        uses: actions/upload-artifact@v7
+        with:
+          name: SupportNSKPC-unsigned
+          path: build/SupportNSKPC.exe
+
+      # --- подпись только для релизных тегов vX.Y.Z (нужны настройки SignPath, см. docs в гайде) ---
+      - name: Submit signing request to SignPath
+        if: env.IS_RELEASE == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
+          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG }}'
+          signing-policy-slug: '${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}'
+          github-artifact-id: '${{ steps.upload-unsigned.outputs.artifact-id }}'
+          wait-for-completion: true
+          output-artifact-directory: 'signed'
+
+      - name: Collect signed exe
+        if: env.IS_RELEASE == 'true'
+        run: |
+          f="$(find signed -iname 'SupportNSKPC.exe' | head -n1)"
+          if [ -z "$f" ]; then
+            z="$(find signed -name '*.zip' | head -n1)"
+            if [ -n "$z" ]; then unzip -o "$z" -d signed/x; f="$(find signed/x -iname 'SupportNSKPC.exe' | head -n1)"; fi
+          fi
+          test -n "$f" || { echo "::error::Подписанный exe не найден"; exit 1; }
+          mkdir -p dist
+          cp "$f" "dist/SupportNSKPC-${{ steps.ver.outputs.version }}.exe"
+          (cd dist && sha256sum *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload signed artifact
+        if: env.IS_RELEASE == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: SupportNSKPC-signed
+          path: dist/*
+
+      - name: Create draft GitHub release
+        if: env.IS_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+            --title "SupportNSKPC ${{ steps.ver.outputs.version }}" --generate-notes

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Конфигурация артефакта для SignPath. Её нужно вставить в SignPath (Project -> Artifact configurations).
+     GitHub upload-artifact упаковывает файл в ZIP, поэтому корневой элемент — zip-file. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="SupportNSKPC.exe">
+      <authenticode-sign/>
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

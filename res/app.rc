@@ -1,0 +1,36 @@
+#include <winuser.h>
+
+/* version.h генерирует Makefile из VERSION (тот же номер, что и APP_VERSION в exe) */
+#include "../build/version.h"
+
+1 ICON "icon.ico"
+101 RCDATA "cacert.pem"
+102 RCDATA "logo.png"
+1 24 "app.manifest"
+
+1 VERSIONINFO
+ FILEVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0
+ PRODUCTVERSION VER_MAJOR,VER_MINOR,VER_PATCH,0
+ FILEOS 0x4
+ FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041904B0"
+    BEGIN
+      VALUE "CompanyName", "NSKPC — Новосибирский компьютерный сервис"
+      VALUE "LegalCopyright", "© NSKPC. Все права защищены."
+      VALUE "Comments", "Клиентское приложение подачи заявок в техническую поддержку NSKPC"
+      VALUE "FileDescription", "Поддержка NSKPC"
+      VALUE "FileVersion", VER_FILE_STR
+      VALUE "InternalName", "SupportNSKPC"
+      VALUE "OriginalFilename", "SupportNSKPC.exe"
+      VALUE "ProductName", "Поддержка NSKPC"
+      VALUE "ProductVersion", VER_FILE_STR
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0419, 0x04B0
+  END
+END
