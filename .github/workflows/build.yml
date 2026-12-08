@@ -99,10 +99,15 @@ jobs:
         with:
           subject-path: 'dist/*.exe'
 
-      - name: Create draft GitHub release
+      - name: Publish files to GitHub release
         if: env.IS_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
-            --title "SupportNSKPC ${{ steps.ver.outputs.version }}" --generate-notes
+          # релиз уже создан через веб-интерфейс — добавляем файлы, иначе создаём черновик
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+              --title "SupportNSKPC ${{ steps.ver.outputs.version }}" --generate-notes
+          fi
