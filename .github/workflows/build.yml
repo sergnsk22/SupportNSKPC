@@ -7,14 +7,14 @@ on:
   pull_request:
   workflow_dispatch:
 
-# actions: read и contents: read нужны SignPath; contents: write — только чтобы создать черновик релиза.
+# contents: write — черновик релиза; id-token и attestations — аттестация сборки.
 permissions:
-  actions: read
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
-    # SignPath для open source проверяет, что все шаги шли на GitHub-hosted раннерах.
     runs-on: ubuntu-latest
     env:
       IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -85,38 +85,19 @@ jobs:
           name: SupportNSKPC-unsigned
           path: build/SupportNSKPC.exe
 
-      # --- подпись только для релизных тегов vX.Y.Z (нужны настройки SignPath, см. docs в гайде) ---
-      - name: Submit signing request to SignPath
-        if: env.IS_RELEASE == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
-          organization-id: '${{ vars.SIGNPATH_ORGANIZATION_ID }}'
-          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG }}'
-          signing-policy-slug: '${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}'
-          github-artifact-id: '${{ steps.upload-unsigned.outputs.artifact-id }}'
-          wait-for-completion: true
-          output-artifact-directory: 'signed'
-
-      - name: Collect signed exe
+      # --- релиз без подписи: только для тегов vX.Y.Z ---
+      - name: Collect exe
         if: env.IS_RELEASE == 'true'
         run: |
-          f="$(find signed -iname 'SupportNSKPC.exe' | head -n1)"
-          if [ -z "$f" ]; then
-            z="$(find signed -name '*.zip' | head -n1)"
-            if [ -n "$z" ]; then unzip -o "$z" -d signed/x; f="$(find signed/x -iname 'SupportNSKPC.exe' | head -n1)"; fi
-          fi
-          test -n "$f" || { echo "::error::Подписанный exe не найден"; exit 1; }
           mkdir -p dist
-          cp "$f" "dist/SupportNSKPC-${{ steps.ver.outputs.version }}.exe"
+          cp build/SupportNSKPC.exe "dist/SupportNSKPC-${{ steps.ver.outputs.version }}.exe"
           (cd dist && sha256sum *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
-      - name: Upload signed artifact
+      - name: Attest build provenance
         if: env.IS_RELEASE == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/attest-build-provenance@v2
         with:
-          name: SupportNSKPC-signed
-          path: dist/*
+          subject-path: 'dist/*.exe'
 
       - name: Create draft GitHub release
         if: env.IS_RELEASE == 'true'
