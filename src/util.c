@@ -171,7 +171,24 @@ void exe_path(wchar_t *out, size_t n) {
     DWORD l = GetModuleFileNameW(NULL, out, (DWORD)n);
     if (l == 0 || l >= n) out[0] = 0;
 }
+int special_folder(int csidl, wchar_t *out);
+void upd_user_root(wchar_t *out, size_t n) {
+    wchar_t base[MAX_PATH];
+    out[0] = 0;
+    if (!special_folder(0x001c /* CSIDL_LOCAL_APPDATA */, base)) return;
+    _snwprintf(out, n - 1, L"%ls\\NSKPC\\app\\", base); out[n - 1] = 0;
+}
+int upd_in_user_copy(void) {
+    wchar_t root[MAX_PATH + 32], exe[MAX_PATH];
+    upd_user_root(root, MAX_PATH + 32); exe_path(exe, MAX_PATH);
+    return root[0] && _wcsnicmp(exe, root, wcslen(root)) == 0;
+}
 void app_dir(wchar_t *out, size_t n) {
+    /* копия из профиля берёт support.ini, cacert.pem и computer_info.json из папки исходной программы */
+    if (upd_in_user_copy()) {
+        DWORD l = GetEnvironmentVariableW(L"NSKPC_HOME", out, (DWORD)n);
+        if (l && l < n) return;
+    }
     exe_path(out, n);
     wchar_t *s = wcsrchr(out, L'\\');
     if (s) s[1] = 0; else out[0] = 0;

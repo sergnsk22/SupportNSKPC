@@ -28,7 +28,7 @@
 
 /* ------------------------------------------------------------------ настройки сборки */
 #ifndef APP_VERSION
-#define APP_VERSION "2.0.19"            /* только цифры и точки: сравнивается числом по частям */
+#define APP_VERSION "2.0.20"            /* только цифры и точки: сравнивается числом по частям */
 #endif
 #ifndef APP_SERVER
 #define APP_SERVER "https://154pk.ru"  /* база для API заявок и файлов обновлений (можно переопределить в support.ini) */
@@ -158,7 +158,14 @@ void diag_run(int quiet);                                                  /* Su
 typedef struct {
     char version[32], url[512], sha256[80], notes[256];
     long long size;
+    char rel[512], sig[700];                    /* url и подпись как в update.json: для повторной проверки копии в профиле */
 } UpdInfo;
+void upd_user_root(wchar_t *out, size_t n);    /* util.c: %LOCALAPPDATA%\\NSKPC\\app\\ — копии программы для обновления без прав */
+int  upd_in_user_copy(void);                   /* util.c: 1 = этот exe запущен из такой копии */
+int  upd_user_handoff(const wchar_t *args, int hidden);   /* запустить более новую проверенную копию из профиля; 1 = запущена, этому процессу пора выйти */
+void upd_sync_copies(void);                    /* служба: заменить старые копии (C:\\NSKPC, автозапуск HKLM) своей версией */
+int  upd_restart_if_replaced(void);            /* трей: файл на диске уже новее — запустить его; 1 = пора выйти */
+int  app_autostart_machine_path(int i, wchar_t *out, size_t n);   /* main.c: путь из i-й записи Run в HKLM; -1 = записи кончились */
 int  upd_service_update(void);                 /* для службы: проверить, скачать, заменить свой exe; 1 = заменён, нужно завершиться */
 int  upd_check(UpdInfo *u);                     /* 1 = есть новая версия, 0 = актуальна, <0 = ошибка */
 int  upd_stage(const UpdInfo *u);               /* скачать+проверить -> exe.new; 1 = готово */

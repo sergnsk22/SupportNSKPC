@@ -667,6 +667,7 @@ static int wp_backoff_sec(int tries) { static const int b[6] = { 60, 120, 300, 6
 /* Значок в трее после входа пользователя: если записи автозапуска нет (или она указывает на отсутствующий файл), служба (SYSTEM) создаёт её
  * для всех пользователей на свою копию в Program Files. Так значок возвращается и на ПК, где остался только процесс службы. */
 static void wp_service_autostart_check(void) {
+    if (workplace_autoupdate_enabled()) upd_sync_copies();
     static int last = -1;
     int r = app_autostart_ensure();
     if (r != last) {
