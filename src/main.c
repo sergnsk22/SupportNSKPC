@@ -369,12 +369,12 @@ static LRESULT CALLBACK TrayProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (wp == TM_LEGACY) { KillTimer(w, TM_LEGACY); upd_cleanup_legacy(); }
         else if (wp == TM_WORK_FIRST) {
             KillTimer(w, TM_WORK_FIRST);
-            if (workplace_mode_enabled(WP_MODE_STARTUP)) workplace_maybe_send(1);
+            if (workplace_mode_enabled(WP_MODE_STARTUP)) workplace_maybe_send_kind(WPK_STARTUP);
             SetTimer(w, TM_WORK_PERIODIC, 12 * 3600 * 1000, NULL);
             SetTimer(w, TM_WORK_30MIN, 30 * 60 * 1000, NULL);
         }
-        else if (wp == TM_WORK_PERIODIC) workplace_maybe_send(1);                              /* общий страховочный цикл раз в 12 часов, следует только общему переключателю */
-        else if (wp == TM_WORK_30MIN) { if (workplace_mode_enabled(WP_MODE_30MIN)) workplace_maybe_send(1); }
+        else if (wp == TM_WORK_PERIODIC) { if (workplace_mode_enabled(WP_MODE_DAILY)) workplace_maybe_send_kind(WPK_DAILY); }   /* резервный режим без службы: раз в 12 часов, пока включён режим «Ежедневно» */
+        else if (wp == TM_WORK_30MIN) { if (workplace_mode_enabled(WP_MODE_30MIN)) workplace_maybe_send_kind(WPK_30MIN); }
         return 0;
     case WM_APP_UPD:
         if (wp == 99) { try_apply(0); return 0; }
@@ -404,7 +404,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
 
     cfg_load();
     relocate_legacy_syswow64(cl);
-    if (has_arg(cl, L"--wpreport")) return workplace_task_main();        /* задача планировщика (SYSTEM): сбор + отправка */
+    if (has_arg(cl, L"--wpreport")) return workplace_task_main();        /* устаревшая задача планировщика: отчёт больше не отправляет (это делает служба), снимает старые задачи */
     if (has_arg(cl, L"--setup")) return workplace_setup_main();          /* вызывается развёртыванием (уже elevated): ставит и запускает службу, если есть computer_info.json. 0=ок,1=нет прав,2=машина не учтена,3=ошибка SCM */
     if (has_arg(cl, L"--service")) return workplace_service_run();       /* вызывается самим SCM при старте службы NSKPCWorkplaceAgent */
     if (has_arg(cl, L"--teardown")) return workplace_teardown_main();    /* снимает задачи планировщика (кнопка «Удалить службы»), тоже только если уже elevated */

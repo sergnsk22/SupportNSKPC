@@ -11,6 +11,9 @@
 #include "app.h"
 #include "jsonw.h"
 #include "workplace.h"
+#include "wpreport.h"
+#include "machine.h"
+#include "wpipc.h"
 #include <objbase.h>
 #include <oleauto.h>
 #include <wbemcli.h>
@@ -43,6 +46,7 @@ static const GUID WP_IID_IWbemLocator  = { 0xdc12a687, 0x737f, 0x11cf, { 0x88, 0
 /* ---------------- WMI ---------------- */
 typedef void (*WPRowCb)(void *ud, wchar_t (*v)[WV]);
 static int wp_sec_done;
+static int wp_stat_ok, wp_stat_fail;   /* счётчики WMI-запросов для журнала: сколько выполнено и сколько не удалось */
 static int wp_wmi_timeouts;
 static const DWORD wp_wmi_budget_ms = 15000;
 
@@ -92,19 +96,19 @@ static IWbemServices *wp_wmi_connect(const wchar_t *ns) {
 }
 static int wp_wmi_query(IWbemServices *svc, const wchar_t *wql, const wchar_t *const *props, int np, WPRowCb cb, void *ud) {
     BSTR bl,bq; IEnumWbemClassObject *en=NULL; HRESULT hr; int rows=0; DWORD t0=GetTickCount(); wchar_t (*v)[WV];
-    if(!svc) return -1;
+    if(!svc){wp_stat_fail++;return -1;}
     bl=SysAllocString(L"WQL"); bq=SysAllocString(wql);
     hr=IWbemServices_ExecQuery(svc,bl,bq,WBEM_FLAG_FORWARD_ONLY|WBEM_FLAG_RETURN_IMMEDIATELY,NULL,&en); SysFreeString(bl); SysFreeString(bq);
-    if(FAILED(hr)||!en){dlog("WMI query failed 0x%08lx: %ls",(unsigned long)hr,wql);return -1;}
+    if(FAILED(hr)||!en){wp_stat_fail++;wlog("WMI query failed 0x%08lx: %ls",(unsigned long)hr,wql);return -1;}
     v=(wchar_t(*)[WV])calloc((size_t)np,WV*sizeof(wchar_t));
-    if(!v){IWbemClassObject_Release(en);return -1;}
+    if(!v){wp_stat_fail++;IWbemClassObject_Release(en);return -1;}
     for(;;){ IWbemClassObject *o=NULL; ULONG ret=0; DWORD el=GetTickCount()-t0; LONG wait; int i;
         if(el>=wp_wmi_budget_ms){wp_wmi_timeouts++;break;} wait=(LONG)(wp_wmi_budget_ms-el);if(wait>3000)wait=3000;
         hr=IEnumWbemClassObject_Next(en,wait,1,&o,&ret); if(hr==WBEM_S_TIMEDOUT)continue; if(hr!=S_OK||!ret||!o)break;
         for(i=0;i<np;i++){VARIANT var; const wchar_t *name=props[i]; int chars=0; if(name[0]==L'#'){chars=1;name++;} v[i][0]=0;VariantInit(&var);if(SUCCEEDED(IWbemClassObject_Get(o,name,0,&var,NULL,NULL)))wp_var_to_str(&var,v[i],WV,chars);VariantClear(&var);wp_trimw(v[i]);}
         cb(ud,v);rows++;IWbemClassObject_Release(o);
     }
-    free(v);IEnumWbemClassObject_Release(en);return rows;
+    wp_stat_ok++;free(v);IEnumWbemClassObject_Release(en);return rows;
 }
 typedef struct { wchar_t out[10][WV]; int got,np; } WPOne;
 static void wp_one_cb(void *ud,wchar_t (*v)[WV]){WPOne *o=(WPOne*)ud;if(o->got)return;for(int i=0;i<o->np&&i<10;i++)wcscpy(o->out[i],v[i]);o->got=1;}
@@ -133,8 +137,8 @@ static const wchar_t *wp_bus_name(int b){switch(b){case 1:return L"SCSI";case 2:
 static void wp_ansi_field(const BYTE *base,DWORD off,DWORD total,wchar_t *out,size_t n){char t[128];size_t i=0;out[0]=0;if(!off||off>=total)return;while(off+i<total&&base[off+i]&&i<127){t[i]=(char)base[off+i];i++;}t[i]=0;trim_inplace(t);MultiByteToWideChar(CP_ACP,0,t,-1,out,(int)n);out[n-1]=0;}
 static unsigned long long wp_le64(const BYTE*p){return (unsigned long long)p[0]|((unsigned long long)p[1]<<8)|((unsigned long long)p[2]<<16)|((unsigned long long)p[3]<<24)|((unsigned long long)p[4]<<32)|((unsigned long long)p[5]<<40)|((unsigned long long)p[6]<<48)|((unsigned long long)p[7]<<56);}
 static int wp_smart_cmd(HANDLE h,int drive,BYTE feat,BYTE *data512){BYTE in[64],out[16+512+8];DWORD ret=0;WP_SENDIN*si=(WP_SENDIN*)in;WP_SENDOUT*so=(WP_SENDOUT*)out;memset(in,0,sizeof in);memset(out,0,sizeof out);si->cbuf=data512?512:0;si->regs.feat=feat;si->regs.count=data512?1:0;si->regs.sector=data512?1:0;si->regs.cyllo=0x4F;si->regs.cylhi=0xC2;si->regs.head=0xA0;si->regs.cmd=0xB0;si->drive=(BYTE)drive;
-    if(!DeviceIoControl(h,data512?WP_SMART_RCV_DRIVE_DATA:WP_SMART_SEND_DRIVE_COMMAND,in,sizeof(WP_SENDIN)-1,out,data512?16+512:16,&ret,NULL)){dlog("workplace smart: legacy IOCTL failed, drive=%d feat=0x%02X GetLastError=%lu",drive,feat,(unsigned long)GetLastError());return 0;}
-    if(so->drverr){dlog("workplace smart: legacy IOCTL drive error, drive=%d feat=0x%02X drverr=0x%02X ideerr=0x%02X",drive,feat,so->drverr,so->ideerr);return 0;}
+    if(!DeviceIoControl(h,data512?WP_SMART_RCV_DRIVE_DATA:WP_SMART_SEND_DRIVE_COMMAND,in,sizeof(WP_SENDIN)-1,out,data512?16+512:16,&ret,NULL)){wlog("workplace smart: legacy IOCTL failed, drive=%d feat=0x%02X GetLastError=%lu",drive,feat,(unsigned long)GetLastError());return 0;}
+    if(so->drverr){wlog("workplace smart: legacy IOCTL drive error, drive=%d feat=0x%02X drverr=0x%02X ideerr=0x%02X",drive,feat,so->drverr,so->ideerr);return 0;}
     if(data512)memcpy(data512,so->buf,512);
     return 1;
 }
@@ -146,7 +150,7 @@ static int wp_ata_pt(HANDLE h,BYTE feat,BYTE cnt,BYTE lbaLow,BYTE lbaMid,BYTE lb
     pt->DataTransferLength=data512?512:0;pt->TimeOutValue=10;pt->DataBufferOffset=data512?sizeof(WP_ATA_PT):0;
     pt->CurrentTaskFile[0]=feat;pt->CurrentTaskFile[1]=cnt;pt->CurrentTaskFile[2]=lbaLow;pt->CurrentTaskFile[3]=lbaMid;pt->CurrentTaskFile[4]=lbaHigh;pt->CurrentTaskFile[5]=0xA0;pt->CurrentTaskFile[6]=cmd;
     bufsz=data512?sizeof buf:sizeof(WP_ATA_PT);
-    if(!DeviceIoControl(h,WP_IOCTL_ATA_PASS_THROUGH,buf,bufsz,buf,bufsz,&ret,NULL)){dlog("workplace smart: ATA_PASS_THROUGH failed, feat=0x%02X cmd=0x%02X GetLastError=%lu",feat,cmd,(unsigned long)GetLastError());return 0;}
+    if(!DeviceIoControl(h,WP_IOCTL_ATA_PASS_THROUGH,buf,bufsz,buf,bufsz,&ret,NULL)){wlog("workplace smart: ATA_PASS_THROUGH failed, feat=0x%02X cmd=0x%02X GetLastError=%lu",feat,cmd,(unsigned long)GetLastError());return 0;}
     if(data512)memcpy(data512,buf+sizeof(WP_ATA_PT),512);
     return 1;
 }
@@ -257,7 +261,7 @@ static int wp_smart_wmi(IWbemServices *cim, IWbemServices *wmir, int index, WP_D
     return d->nattr > 0;
 }
 
-static int wp_collect_disks(WP_Disk*d,int*nd,IWbemServices*stor,IWbemServices*cim,IWbemServices*wmir,wchar_t issues[][220],char issec[][12],char issev[][8],int*ni){WPRelList rl;memset(&rl,0,sizeof rl);static const wchar_t*rp[]={L"DeviceId",L"Temperature",L"Wear",L"PowerOnHours",L"ReadErrorsUncorrected",L"WriteErrorsUncorrected"};if(stor)wp_wmi_query(stor,L"SELECT * FROM MSFT_StorageReliabilityCounter",rp,6,wp_rel_cb,&rl);if(WP_NO_SMART)return 0;for(int i=0;i<MAX_DISKS;i++){wchar_t path[40];HANDLE h;WP_Disk*x;if(*nd>=MAX_DISKS)break;_snwprintf(path,39,L"\\\\.\\PhysicalDrive%d",i);path[39]=0;h=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);if(h==INVALID_HANDLE_VALUE)h=CreateFileW(path,0,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);if(h==INVALID_HANDLE_VALUE)continue;x=&d[(*nd)++];memset(x,0,sizeof*x);x->index=i;x->ssd=-1;x->temp=-1;x->nv_temp=-1;BYTE buf[1024];DWORD ret=0;WP_QUERY q;memset(&q,0,sizeof q);memset(buf,0,sizeof buf);if(DeviceIoControl(h,WP_IOCTL_STORAGE_QUERY_PROPERTY,&q,sizeof q,buf,sizeof buf,&ret,NULL)&&ret>=sizeof(WP_DEVDESC)-1){WP_DEVDESC*dd=(WP_DEVDESC*)buf;wchar_t ven[60],prod[80],rev[40];wp_ansi_field(buf,dd->VendorOff,ret,ven,60);wp_ansi_field(buf,dd->ProductOff,ret,prod,80);wp_ansi_field(buf,dd->RevOff,ret,rev,40);wp_ansi_field(buf,dd->SerialOff,ret,x->serial,70);if(ven[0]&&_wcsicmp(ven,L"ATA")!=0)_snwprintf(x->model,99,L"%ls %ls",ven,prod);else wcsncpy(x->model,prod,99);x->model[99]=0;wp_trimw(x->model);wcsncpy(x->fw,rev,39);x->bus=(int)dd->BusType;wcsncpy(x->busname,wp_bus_name(x->bus),15);}WP_LENGTH li;memset(&li,0,sizeof li);if(DeviceIoControl(h,WP_IOCTL_DISK_GET_LENGTH_INFO,NULL,0,&li,sizeof li,&ret,NULL))x->size=(unsigned long long)li.Length;WP_QUERY sq;WP_SEEKDESC sd;memset(&sq,0,sizeof sq);memset(&sd,0,sizeof sd);sq.PropertyId=7;if(DeviceIoControl(h,WP_IOCTL_STORAGE_QUERY_PROPERTY,&sq,sizeof sq,&sd,sizeof sd,&ret,NULL)&&ret>=sizeof sd)x->ssd=sd.Incurs?0:1;if(x->bus==17)x->ssd=1;if(x->bus==17)x->nvme_ok=wp_smart_nvme(h,x);else if(x->bus==3||x->bus==11||x->bus==8||x->bus==1||x->bus==10||x->bus==0){x->smart_ok=wp_smart_wmi(cim,wmir,x->index,x);if(!x->smart_ok)x->smart_ok=wp_smart_ata_pt(h,x);if(!x->smart_ok)x->smart_ok=wp_smart_ata(h,x);if(!x->smart_ok)dlog("workplace smart: no SMART data, index=%d bus=%ls model=%ls (см. строки выше про конкретную ошибку IOCTL)",x->index,x->busname,x->model);}   /* legacy IOCTL почти всегда молчит на AHCI — пробуем ATA PASS THROUGH */CloseHandle(h);if(x->bus==17)wcscpy(x->kind,L"NVMe SSD");else if(x->ssd==1)wcscpy(x->kind,L"SSD");else if(x->ssd==0)wcscpy(x->kind,L"HDD");else wcscpy(x->kind,x->bus==7?L"USB":L"—");if(x->bus==8||wp_has_ci(x->model,L"logical volume")||wp_has_ci(x->model,L"raid")||wp_has_ci(x->model,L"smart array"))wcscpy(x->kind,L"Том RAID");wp_disk_assess(x);if(!x->smart_ok&&!x->nvme_ok){for(int k=0;k<rl.n;k++)if(rl.a[k].id==x->index&&rl.a[k].has){WPRel*c=&rl.a[k];x->temp=c->temp;x->poh=c->poh;x->poh_ok=c->has_poh;x->health=1;wchar_t nt[220]=L"";if(c->errs){wchar_t t[80];_snwprintf(t,79,L"неисправленные ошибки чтения/записи: %d; ",c->errs);t[79]=0;wp_append(nt,220,t);x->health=2;}if(c->wear>=90){wp_append(nt,220,L"износ 90% и более; ");x->health=c->wear>=100?3:2;}if(x->temp>=55){wchar_t t[60];_snwprintf(t,59,L"температура %d °C; ",x->temp);t[59]=0;wp_append(nt,220,t);if(x->health<2)x->health=2;}wcsncpy(x->note,nt,219);x->note[219]=0;break;}}if(x->health>=2&&*ni<MAX_ISSUES){_snwprintf(issues[*ni],219,L"Диск %d (%ls): %ls",x->index,x->model,x->note[0]?x->note:L"состояние требует внимания");issues[*ni][219]=0;strcpy(issec[*ni],"disk");strcpy(issev[*ni],x->health>=3?"fail":"warn");(*ni)++;}}return *nd>0;}
+static int wp_collect_disks(WP_Disk*d,int*nd,IWbemServices*stor,IWbemServices*cim,IWbemServices*wmir,wchar_t issues[][220],char issec[][12],char issev[][8],int*ni){WPRelList rl;memset(&rl,0,sizeof rl);static const wchar_t*rp[]={L"DeviceId",L"Temperature",L"Wear",L"PowerOnHours",L"ReadErrorsUncorrected",L"WriteErrorsUncorrected"};if(stor)wp_wmi_query(stor,L"SELECT * FROM MSFT_StorageReliabilityCounter",rp,6,wp_rel_cb,&rl);if(WP_NO_SMART)return 0;for(int i=0;i<MAX_DISKS;i++){wchar_t path[40];HANDLE h;WP_Disk*x;if(*nd>=MAX_DISKS)break;_snwprintf(path,39,L"\\\\.\\PhysicalDrive%d",i);path[39]=0;h=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);if(h==INVALID_HANDLE_VALUE)h=CreateFileW(path,0,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,0,NULL);if(h==INVALID_HANDLE_VALUE)continue;x=&d[(*nd)++];memset(x,0,sizeof*x);x->index=i;x->ssd=-1;x->temp=-1;x->nv_temp=-1;BYTE buf[1024];DWORD ret=0;WP_QUERY q;memset(&q,0,sizeof q);memset(buf,0,sizeof buf);if(DeviceIoControl(h,WP_IOCTL_STORAGE_QUERY_PROPERTY,&q,sizeof q,buf,sizeof buf,&ret,NULL)&&ret>=sizeof(WP_DEVDESC)-1){WP_DEVDESC*dd=(WP_DEVDESC*)buf;wchar_t ven[60],prod[80],rev[40];wp_ansi_field(buf,dd->VendorOff,ret,ven,60);wp_ansi_field(buf,dd->ProductOff,ret,prod,80);wp_ansi_field(buf,dd->RevOff,ret,rev,40);wp_ansi_field(buf,dd->SerialOff,ret,x->serial,70);if(ven[0]&&_wcsicmp(ven,L"ATA")!=0)_snwprintf(x->model,99,L"%ls %ls",ven,prod);else wcsncpy(x->model,prod,99);x->model[99]=0;wp_trimw(x->model);wcsncpy(x->fw,rev,39);x->bus=(int)dd->BusType;wcsncpy(x->busname,wp_bus_name(x->bus),15);}WP_LENGTH li;memset(&li,0,sizeof li);if(DeviceIoControl(h,WP_IOCTL_DISK_GET_LENGTH_INFO,NULL,0,&li,sizeof li,&ret,NULL))x->size=(unsigned long long)li.Length;WP_QUERY sq;WP_SEEKDESC sd;memset(&sq,0,sizeof sq);memset(&sd,0,sizeof sd);sq.PropertyId=7;if(DeviceIoControl(h,WP_IOCTL_STORAGE_QUERY_PROPERTY,&sq,sizeof sq,&sd,sizeof sd,&ret,NULL)&&ret>=sizeof sd)x->ssd=sd.Incurs?0:1;if(x->bus==17)x->ssd=1;if(x->bus==17)x->nvme_ok=wp_smart_nvme(h,x);else if(x->bus==3||x->bus==11||x->bus==8||x->bus==1||x->bus==10||x->bus==0){x->smart_ok=wp_smart_wmi(cim,wmir,x->index,x);if(!x->smart_ok)x->smart_ok=wp_smart_ata_pt(h,x);if(!x->smart_ok)x->smart_ok=wp_smart_ata(h,x);if(!x->smart_ok)wlog("workplace smart: no SMART data, index=%d bus=%ls model=%ls (см. строки выше про конкретную ошибку IOCTL)",x->index,x->busname,x->model);}   /* legacy IOCTL почти всегда молчит на AHCI — пробуем ATA PASS THROUGH */CloseHandle(h);if(x->bus==17)wcscpy(x->kind,L"NVMe SSD");else if(x->ssd==1)wcscpy(x->kind,L"SSD");else if(x->ssd==0)wcscpy(x->kind,L"HDD");else wcscpy(x->kind,x->bus==7?L"USB":L"—");if(x->bus==8||wp_has_ci(x->model,L"logical volume")||wp_has_ci(x->model,L"raid")||wp_has_ci(x->model,L"smart array"))wcscpy(x->kind,L"Том RAID");wp_disk_assess(x);if(!x->smart_ok&&!x->nvme_ok){for(int k=0;k<rl.n;k++)if(rl.a[k].id==x->index&&rl.a[k].has){WPRel*c=&rl.a[k];x->temp=c->temp;x->poh=c->poh;x->poh_ok=c->has_poh;x->health=1;wchar_t nt[220]=L"";if(c->errs){wchar_t t[80];_snwprintf(t,79,L"неисправленные ошибки чтения/записи: %d; ",c->errs);t[79]=0;wp_append(nt,220,t);x->health=2;}if(c->wear>=90){wp_append(nt,220,L"износ 90% и более; ");x->health=c->wear>=100?3:2;}if(x->temp>=55){wchar_t t[60];_snwprintf(t,59,L"температура %d °C; ",x->temp);t[59]=0;wp_append(nt,220,t);if(x->health<2)x->health=2;}wcsncpy(x->note,nt,219);x->note[219]=0;break;}}if(x->health>=2&&*ni<MAX_ISSUES){_snwprintf(issues[*ni],219,L"Диск %d (%ls): %ls",x->index,x->model,x->note[0]?x->note:L"состояние требует внимания");issues[*ni][219]=0;strcpy(issec[*ni],"disk");strcpy(issev[*ni],x->health>=3?"fail":"warn");(*ni)++;}}return *nd>0;}
 
 /* ---------------- WMI callbacks for JSON ---------------- */
 typedef struct { JB *j; } WPJ;
@@ -271,7 +275,7 @@ static int wp_issue_health(const char issev[][8],int n){int h=0;for(int i=0;i<n;
 
 /* Независимые от WMI сведения об ОС: реестр + GetVersionEx. На XP это 5.1 (x86) или 5.2 (x64). */
 static char wp_task_note[200];   /* итог проверки/создания задач планировщика — уходит в отчёт (поле system.sched_task) */
-static int wp_is_admin(void){
+int wp_is_admin(void){
     SID_IDENTIFIER_AUTHORITY nt=SECURITY_NT_AUTHORITY;PSID sid=NULL;BOOL m=FALSE;
     if(!AllocateAndInitializeSid(&nt,2,SECURITY_BUILTIN_DOMAIN_RID,DOMAIN_ALIAS_RID_ADMINS,0,0,0,0,0,0,&sid))return 0;
     if(!CheckTokenMembership(NULL,sid,&m))m=FALSE;
@@ -288,9 +292,10 @@ static void wp_sys_extra(JB*j){
     jb_b(j,"os_xp",vi.dwMajorVersion==5&&(vi.dwMinorVersion==1||vi.dwMinorVersion==2));
 }
 
-static int wp_collect_json(char **out,size_t*outlen){
-    *out=NULL;*outlen=0;wp_wmi_timeouts=0;HRESULT co=CoInitializeEx(NULL,COINIT_MULTITHREADED);if(FAILED(co)&&co!=RPC_E_CHANGED_MODE)return 0;
+int wp_collect_json_ex(char **out,size_t*outlen,WpCollectStats*stx){
+    *out=NULL;*outlen=0;wp_wmi_timeouts=0;wp_stat_ok=0;wp_stat_fail=0;if(stx)memset(stx,0,sizeof*stx);HRESULT co=CoInitializeEx(NULL,COINIT_MULTITHREADED);if(FAILED(co)&&co!=RPC_E_CHANGED_MODE)return 0;
     IWbemServices*cim=wp_wmi_connect(L"ROOT\\CIMV2");IWbemServices*stor=wp_wmi_connect(L"ROOT\\Microsoft\\Windows\\Storage");IWbemServices*wmir=wp_wmi_connect(L"ROOT\\WMI");
+    if(!cim)wlog("workplace: не удалось подключиться к WMI ROOT\\CIMV2");
     CompanyInfo ci;sysinfo_company(&ci);char host[64];sysinfo_hostname(host,sizeof host);char localip[160];sysinfo_local_ips(localip,sizeof localip);
     JB j;jb_init(&j);SYSTEMTIME st;GetLocalTime(&st);char iso[32];_snprintf(iso,sizeof iso,"%04d-%02d-%02dT%02d:%02d:%02d",st.wYear,st.wMonth,st.wDay,st.wHour,st.wMinute,st.wSecond);iso[sizeof iso-1]=0;
     jb_obj(&j,NULL);jb_a(&j,"action","workplace_report");jb_u(&j,"schema",1);jb_a(&j,"tool","NSKPC-SUPPORT " APP_VERSION);jb_a(&j,"generated",iso);jb_a(&j,"company",ci.company);jb_a(&j,"company_full",ci.company_full);jb_a(&j,"computer",ci.computer);jb_a(&j,"hostname",host);jb_a(&j,"local_ip",localip);jb_a(&j,"agent_version",APP_VERSION);
@@ -308,6 +313,7 @@ static int wp_collect_json(char **out,size_t*outlen){
     /* issues from disk + obvious low free space + driver problems */
     for(wchar_t*p=drives;p&&*p;p+=wcslen(p)+1){ULARGE_INTEGER freeb,totalb,totalfree; if(!GetDiskFreeSpaceExW(p,&freeb,&totalb,&totalfree)||!totalb.QuadPart)continue;unsigned long long pct=(freeb.QuadPart*100ULL)/totalb.QuadPart;if(pct<10&&ni<MAX_ISSUES){_snwprintf(issues[ni],219,L"%ls свободно только %I64u%%",p,pct);issues[ni][219]=0;strcpy(issec[ni],"volume");strcpy(issev[ni],"warn");ni++;}}
     jb_u(&j,"wmi_timeouts",(unsigned long long)wp_wmi_timeouts);jb_u(&j,"collect_failures",0);int health=wp_issue_health(issev,ni);jb_a(&j,"health",health>=3?"fail":health>=2?"warn":"ok");jb_arr(&j,"issues");for(int i=0;i<ni;i++){jb_obj(&j,NULL);jb_a(&j,"section",issec[i]);jb_a(&j,"severity",issev[i][0]?issev[i]:"warn");jb_s(&j,"text",issues[i]);jb_end(&j);}jb_end(&j);jb_end(&j);
+    if(stx){stx->cim_ok=cim!=NULL;stx->wmi_ok=wp_stat_ok;stx->wmi_fail=wp_stat_fail;stx->wmi_timeouts=wp_wmi_timeouts;stx->disks=nd;for(int i=0;i<nd;i++){if(disks[i].smart_ok)stx->smart_ok++;else if(disks[i].nvme_ok)stx->nvme_ok++;else stx->smart_missing++;}}
     if(cim) IWbemServices_Release(cim);
     if(stor) IWbemServices_Release(stor);
     if(wmir) IWbemServices_Release(wmir);
@@ -316,47 +322,13 @@ static int wp_collect_json(char **out,size_t*outlen){
     *out=j.p;*outlen=j.len;return 1;
 }
 
-static long long wp_epoch(void){return (long long)time(NULL);}
-static long long wp_read_last(void){wchar_t p[MAX_PATH+64];char*b=NULL;size_t n=0;data_dir(p,MAX_PATH);wcscat(p,L"workplace_last.txt");if(!file_read(p,&b,&n,64))return 0;long long v=atoll(b);free(b);return v>0?v:0;}
-static void wp_write_last(long long now){wchar_t p[MAX_PATH+64];char b[32];data_dir(p,MAX_PATH);wcscat(p,L"workplace_last.txt");_snprintf(b,sizeof b,"%I64d\n",now);file_write_atomic(p,b,strlen(b));}
-static int wp_send(char*json,size_t len){
-    /* Повторы с нарастающей паузой: при загрузке ПК сеть часто поднимается не сразу. 4xx (кроме 408/429) не повторяем. */
-    static const DWORD delays[]={0,5000,15000,45000,120000,300000};
-    char hdr[600],url[320];
-    _snprintf(hdr,sizeof hdr,"Content-Type: application/json; charset=utf-8\r\nX-NSKPC-Key: %s\r\n",APP_KEY);
-    _snprintf(url,sizeof url,"%s%s?action=workplace_report",cfg_server(),API_PATH);
-    for(int a=0;a<(int)(sizeof delays/sizeof delays[0]);a++){
-        NetResp r;int rc,ok,transient;
-        if(delays[a])Sleep(delays[a]);
-        rc=net_request("POST",url,hdr,json,len,&r,8192,30000);
-        dlog("workplace report: attempt=%d rc=%d http=%d %s",a+1,rc,r.status,rc?r.err:"");
-        ok=rc==NET_OK&&r.status==200&&r.body&&strstr(r.body,"\"ok\":true");
-        transient=rc!=NET_OK||r.status>=500||r.status==429||r.status==408;
-        net_free(&r);
-        if(ok)return 1;
-        if(!transient)return 0;
-    }
-    return 0;
-}
 
-/* Дописывает в конец JSON-объекта поля collect_mode / collect_note (note — только безопасный текст без кавычек). */
-static int wp_tag(char **json, size_t *len, const char *mode, const char *note) {
-    char extra[700], safe[560]; size_t i, k = 0, pos, n; char *nj, *end;
-    for (i = 0; note[i] && k + 7 < sizeof safe; i++) { unsigned char c = (unsigned char)note[i]; if (c == '"' || c == '\\' || c < 0x20) safe[k++] = ' '; else safe[k++] = (char)c; }
-    safe[k] = 0;
-    _snprintf(extra, sizeof extra, ",\"collect_mode\":\"%s\",\"collect_note\":\"%s\"", mode, safe); extra[sizeof extra - 1] = 0; n = strlen(extra);
-    nj = (char *)realloc(*json, *len + n + 2); if (!nj) return 0; *json = nj; nj[*len] = 0;
-    end = strrchr(nj, '}'); if (!end) return 0;
-    pos = (size_t)(end - nj);
-    memmove(nj + pos + n, nj + pos, *len - pos + 1);
-    memcpy(nj + pos, extra, n); *len += n; nj[*len] = 0;
-    return 1;
-}
+/* ======================================================================================================== */
+int workplace_in_service(void) { return g_wp_service; }
 
-
-/* ================= задачи планировщика (SYSTEM) =================
- * Создаются только процессом с правами администратора. Задача запускает КОПИЮ exe из %ProgramFiles%\NSKPC
- * (писать туда могут только администраторы): запускать от SYSTEM файл из каталога, доступного пользователю на запись, нельзя. */
+/* ================= служба и настройки =================
+ * Служба NSKPCWorkplaceAgent (LocalSystem) работает автономно: настройки берёт из машинного хранилища (%ProgramData%\NSKPC\Settings),
+ * не зависит ни от консольной сессии, ни от RDP, ни от вошедшего пользователя. Старые задачи планировщика — только для удаления. */
 #define WP_TASK_LOGON "NSKPC_Workplace_Logon"     /* задачи планировщика старых версий — только для миграции/удаления */
 #define WP_TASK_DAILY "NSKPC_Workplace_Daily"
 #define WP_SERVICE_NAME    L"NSKPCWorkplaceAgent"
@@ -365,8 +337,17 @@ static int wp_tag(char **json, size_t *len, const char *mode, const char *note) 
 #ifndef SERVICE_ACCEPT_USER_DEFINED_CONTROL
 #define SERVICE_ACCEPT_USER_DEFINED_CONTROL 0x00000100
 #endif
+#ifndef SEE_MASK_NOASYNC
+#define SEE_MASK_NOASYNC 0x00000100
+#endif
 
-/* ------------------------------------------------------------ настройки мониторинга (settings.dat пользователя) */
+#define WP_TICK_MS               15000          /* шаг планировщика службы: короткий, чтобы не пропускать время отправки */
+#define WP_STARTUP_DELAY_SEC     30             /* пауза после старта службы: WMI и сеть часто поднимаются не сразу */
+#define WP_STARTUP_DEDUP_SEC     600            /* стартовый отчёт не повторяется, если такой уже ушёл меньше 10 минут назад (перезапуск службы) */
+#define WP_MANUAL_COOLDOWN_SEC   10
+#define WP_PERM_RETRY_SEC        (6 * 3600)     /* после постоянной ошибки (например, HTTP 403) пробуем не чаще раза в 6 часов */
+
+/* ------------------------------------------------------------ настройки мониторинга (общий источник: машинное хранилище, см. settings.c) */
 int workplace_monitor_enabled(void) { return atoi(cfg_get("wp_monitor", "1")) != 0; }
 void workplace_set_monitor_enabled(int on) { cfg_set("wp_monitor", on ? "1" : "0"); }
 
@@ -380,20 +361,6 @@ int workplace_mode_enabled(wp_mode_t m) {
 }
 void workplace_set_mode(wp_mode_t m, int on) { cfg_set(wp_mode_key(m), on ? "1" : "0"); }
 
-/* Обычный, видимый запрос Windows на повышение: системный диалог UAC, который администратор
- * этого конкретного ПК (на неприсоединённых к домену машинах это обычно и есть вошедший
- * пользователь) подтверждает один раз. Никаких паролей, никакой отдельной учётки — после
- * подтверждения тут же запускается наш же "--setup" уже с настоящими правами администратора. */
-int workplace_request_setup_elevation(void) {
-    wchar_t exe[MAX_PATH]; if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 0;
-    SHELLEXECUTEINFOW sei; memset(&sei, 0, sizeof sei);
-    sei.cbSize = sizeof sei; sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = L"runas"; sei.lpFile = exe; sei.lpParameters = L"--setup"; sei.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&sei)) { dlog("workplace setup: пользователь отклонил UAC или ошибка (code %lu)", (unsigned long)GetLastError()); return 0; }
-    if (sei.hProcess) { WaitForSingleObject(sei.hProcess, 20000); CloseHandle(sei.hProcess); }
-    return 1;
-}
-
 int workplace_autoupdate_enabled(void) {
     if (!workplace_identified()) return 0;        /* нет computer_info.json — автопроверка обновлений не идёт */
     return atoi(cfg_get("autoupdate", "1")) != 0;
@@ -403,6 +370,47 @@ void workplace_set_autoupdate_enabled(int on) { cfg_set("autoupdate", on ? "1" :
 int workplace_identified(void) {
     CompanyInfo ci; sysinfo_company(&ci);
     return ci.from_file && ci.company[0] != 0;
+}
+
+/* ------------------------------------------------------------ повышение прав (UAC) */
+/* Запуск этого же exe с параметром через стандартный UAC ("runas"). r->uac_denied = пользователь отказался в окне UAC;
+ * r->exit_code — код завершения процесса. Возвращает 1, если процесс запущен. Паролей программа не знает и не просит. */
+int workplace_elevate(const wchar_t *params, unsigned long wait_ms, void (*on_started)(void *), void *ud, WpElevResult *r) {
+    wchar_t exe[MAX_PATH]; SHELLEXECUTEINFOW sei; WpElevResult tmp;
+    if (!r) r = &tmp;
+    memset(r, 0, sizeof *r);
+    if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) { r->error = GetLastError(); return 0; }
+    memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei; sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas"; sei.lpFile = exe; sei.lpParameters = params; sei.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&sei)) {
+        r->error = GetLastError(); r->uac_denied = (r->error == ERROR_CANCELLED);
+        wlog("elevate: '%ls' не запущен: %s (код %lu)", params, r->uac_denied ? "пользователь отклонил UAC" : "ошибка запуска", r->error);
+        return 0;
+    }
+    r->started = 1;
+    wlog("elevate: '%ls' запущен с правами администратора", params);
+    if (on_started) on_started(ud);
+    if (sei.hProcess) {
+        DWORD ec = 0;
+        if (WaitForSingleObject(sei.hProcess, (DWORD)wait_ms) == WAIT_OBJECT_0 && GetExitCodeProcess(sei.hProcess, &ec)) r->exit_code = ec;
+        else { r->timed_out = 1; r->exit_code = (unsigned long)-1; }
+        CloseHandle(sei.hProcess);
+    } else { r->timed_out = 1; r->exit_code = (unsigned long)-1; }
+    wlog("elevate: '%ls' завершён, код=%ld%s", params, (long)r->exit_code, r->timed_out ? " (ожидание прервано по времени)" : "");
+    return 1;
+}
+/* Совместимость со старым API: 1 только если --setup действительно завершился успешно (раньше возвращалось 1 при согласии в UAC). */
+int workplace_request_setup_elevation(void) {
+    WpElevResult r;
+    if (!workplace_elevate(L"--setup", 120000, NULL, NULL, &r)) return 0;
+    if (r.timed_out || r.exit_code != 0) return workplace_service_state() == WPS_RUNNING;
+    return 1;
+}
+int workplace_request_teardown_elevation(void) {
+    WpElevResult r;
+    if (!workplace_elevate(L"--teardown", 60000, NULL, NULL, &r)) return 0;
+    return !r.timed_out && r.exit_code == 0;
 }
 
 static DWORD wp_run_hidden(wchar_t *cmd, DWORD timeout) {
@@ -432,7 +440,7 @@ static int wp_renew_dhcp(void) {
         if (sz >= sizeof(LONG)) {
             info = (WP_IFINFO *)malloc(sz);
             if (info && gi(info, &sz) == NO_ERROR) {
-                for (LONG i = 0; i < info->Num; i++) { DWORD rc = rn(&info->Adapter[i]); dlog("workplace service: IpRenewAddress idx=%lu rc=%lu", (unsigned long)info->Adapter[i].Index, (unsigned long)rc); if (rc == NO_ERROR) renewed++; }
+                for (LONG i = 0; i < info->Num; i++) { DWORD rc = rn(&info->Adapter[i]); wlog("workplace service: IpRenewAddress idx=%lu rc=%lu", (unsigned long)info->Adapter[i].Index, (unsigned long)rc); if (rc == NO_ERROR) renewed++; }
             }
             free(info);
         }
@@ -445,14 +453,17 @@ static int wp_task_copy_exe(wchar_t *dst) {      /* 1 = защищённая к�
     wchar_t src[MAX_PATH], dir[MAX_PATH], tmp[MAX_PATH + 8]; WIN32_FILE_ATTRIBUTE_DATA a, b;
     if (!GetModuleFileNameW(NULL, src, MAX_PATH)) return 0;
     if (!ExpandEnvironmentStringsW(L"%ProgramFiles%\\NSKPC", dir, MAX_PATH)) return 0;
-    CreateDirectoryW(dir, NULL);
+    /* Служба SYSTEM запускает файл только из каталога, куда обычный пользователь писать не может: создаём/проверяем каталог и
+     * задаём ему права (SYSTEM и Администраторы — всё, остальные — чтение). Если каталог чужой или защитить его нельзя — не ставим. */
+    if (!machine_secure_dir(dir)) { wlog("workplace service: каталог службы %ls не удалось защитить — установка отменена", dir); return 0; }
     _snwprintf(dst, MAX_PATH - 1, L"%ls\\SupportNSKPC.exe", dir); dst[MAX_PATH - 1] = 0;
     if (_wcsicmp(src, dst) == 0) return 1;
     if (GetFileAttributesExW(src, GetFileExInfoStandard, &a) && GetFileAttributesExW(dst, GetFileExInfoStandard, &b)
         && CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) == 0 && a.nFileSizeLow == b.nFileSizeLow) return 1;
     _snwprintf(tmp, MAX_PATH + 7, L"%ls.new", dst);
-    if (!CopyFileW(src, tmp, FALSE)) return 0;
+    if (!CopyFileW(src, tmp, FALSE)) { wlog("workplace service: не удалось скопировать exe службы (ошибка %lu)", (unsigned long)GetLastError()); return 0; }
     if (!MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(tmp); return 0; }   /* копия занята задачей — обновится в следующий раз */
+    wlog("workplace service: exe службы обновлён в %ls", dir);
     return 1;
 }
 static int wp_task_exists(const wchar_t *sch, const wchar_t *name) {
@@ -465,73 +476,12 @@ static int wp_task_remove(const wchar_t *sch, const wchar_t *name) {
     _snwprintf(cmd, sizeof cmd / sizeof cmd[0] - 1, L"\"%ls\" /Delete /TN %ls /F", sch, name); cmd[sizeof cmd / sizeof cmd[0] - 1] = 0;
     return wp_run_hidden(cmd, 15000) == 0;
 }
-/* Снимает задачи планировщика старых версий (2.0.14 и раньше), если они остались на машине
- * после обновления. Вызывается и из старта службы (от SYSTEM — без проблем с правами), и из
- * --teardown на всякий случай. */
-static int wp_remove_legacy_tasks(void) {
-    wchar_t sch[MAX_PATH], mark[MAX_PATH + 64]; int removed = 0; char *mb = NULL; size_t mn = 0;
-    data_dir(mark, MAX_PATH); wcscat(mark, L"legacy_tasks_checked.dat");
-    if (file_read(mark, &mb, &mn, 16)) { free(mb); return 0; }       /* уже проверяли один раз — schtasks.exe больше не запускаем */
-    if (!wp_schtasks_path(sch)) return 0;
-    if (wp_task_exists(sch, L"" WP_TASK_LOGON) && wp_task_remove(sch, L"" WP_TASK_LOGON)) removed++;
-    if (wp_task_exists(sch, L"" WP_TASK_DAILY) && wp_task_remove(sch, L"" WP_TASK_DAILY)) removed++;
-    if (removed) dlog("workplace: сняты задачи планировщика старых версий (%d)", removed);
-    file_write_atomic(mark, "1\n", 2);
-    return removed;
-}
-
 static void wp_service_stop_wait(SC_HANDLE svc) {          /* остановить запущенную службу и дождаться — иначе её exe нельзя заменить */
     SERVICE_STATUS st;
     if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_STOPPED) return;
     ControlService(svc, SERVICE_CONTROL_STOP, &st);
     for (int i = 0; i < 40; i++) { if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_STOPPED) break; Sleep(500); }
 }
-static void wp_service_set_recovery(SC_HANDLE svc) {        /* перезапуск при падении: на этом держится самообновление службы */
-    SC_ACTION act[3]; SERVICE_FAILURE_ACTIONSW fa;
-    for (int i = 0; i < 3; i++) { act[i].Type = SC_ACTION_RESTART; act[i].Delay = 5000; }
-    memset(&fa, 0, sizeof fa);
-    fa.dwResetPeriod = 24 * 60 * 60; fa.cActions = 3; fa.lpsaActions = act;
-    ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
-}
-static int wp_service_install(void) {
-    wchar_t exe[MAX_PATH], bin[MAX_PATH + 16];
-    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
-    if (!scm) return 0;
-    SC_HANDLE svc = OpenServiceW(scm, WP_SERVICE_NAME, SERVICE_ALL_ACCESS);
-    if (svc) wp_service_stop_wait(svc);                     /* копия в Program Files может быть занята работающей службой */
-    /* Служба SYSTEM не должна запускать exe из пользовательской папки, доступной на запись. */
-    if (!wp_task_copy_exe(exe)) { dlog("workplace service: не удалось подготовить защищённую копию в Program Files"); if (svc) CloseServiceHandle(svc); CloseServiceHandle(scm); return 0; }
-    _snwprintf(bin, MAX_PATH + 16, L"\"%ls\" --service", exe); bin[MAX_PATH + 15] = 0;
-    if (svc) {
-        /* конфигурацию меняем только если она отличается — без лишних перезаписей */
-        DWORD need = 0; int same = 0;
-        QueryServiceConfigW(svc, NULL, 0, &need);
-        if (need) {
-            QUERY_SERVICE_CONFIGW *qc = (QUERY_SERVICE_CONFIGW *)malloc(need);
-            if (qc && QueryServiceConfigW(svc, qc, need, &need))
-                same = qc->lpBinaryPathName && _wcsicmp(qc->lpBinaryPathName, bin) == 0 && qc->dwStartType == SERVICE_AUTO_START;
-            free(qc);
-        }
-        if (!same) ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, bin, NULL, NULL, NULL, NULL, NULL, NULL);
-    } else {
-        svc = CreateServiceW(scm, WP_SERVICE_NAME, WP_SERVICE_DISPLAY, SERVICE_ALL_ACCESS,
-                              SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                              bin, NULL, NULL, NULL, NULL, NULL);
-    }
-    int ok = 0;
-    if (svc) {
-        SERVICE_DESCRIPTIONW desc; desc.lpDescription = L"Собирает диагностику диска (SMART) и отправляет в техподдержку NSKPC согласно настройкам приложения.";
-        ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
-        wp_service_set_recovery(svc);
-        SERVICE_STATUS st;
-        if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_STOPPED) StartServiceW(svc, 0, NULL);
-        ok = 1;
-        CloseServiceHandle(svc);
-    }
-    CloseServiceHandle(scm);
-    return ok;
-}
-
 static int wp_service_remove(void) {
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     if (!scm) return 0;
@@ -548,14 +498,130 @@ static int wp_service_remove(void) {
     return ok;
 }
 
-int workplace_tasks_installed(void) {
-    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!scm) return 0;
-    SC_HANDLE svc = OpenServiceW(scm, WP_SERVICE_NAME, SERVICE_QUERY_STATUS);
-    int exists = svc != NULL;
-    if (svc) CloseServiceHandle(svc);
+/* Снимает задачи планировщика старых версий (2.0.14 и раньше), если они остались на машине. Анализ: задачи запускали
+ * "SupportNSKPC.exe --wpreport" от SYSTEM и вместе со службой отправили бы отчёт дважды, поэтому служба и --teardown их удаляют.
+ * Метка «уже проверено» лежит в машинном каталоге State (или в папке пользователя, если машинного хранилища нет). */
+static int wp_remove_legacy_tasks(int force) {
+    wchar_t sch[MAX_PATH], mark[MAX_PATH + 64]; int removed = 0; char *mb = NULL; size_t mn = 0;
+    if (machine_state_dir(mark, MAX_PATH)) wcscat(mark, L"legacy_tasks_checked.dat"); else { data_dir(mark, MAX_PATH); wcscat(mark, L"legacy_tasks_checked.dat"); }
+    if (!force && file_read(mark, &mb, &mn, 16)) { free(mb); return 0; }       /* уже проверяли один раз — schtasks.exe больше не запускаем */
+    if (!wp_schtasks_path(sch)) return 0;
+    if (wp_task_exists(sch, L"" WP_TASK_LOGON) && wp_task_remove(sch, L"" WP_TASK_LOGON)) removed++;
+    if (wp_task_exists(sch, L"" WP_TASK_DAILY) && wp_task_remove(sch, L"" WP_TASK_DAILY)) removed++;
+    wlog("workplace: задачи планировщика старых версий: снято %d", removed);
+    file_write_atomic(mark, "1\n", 2);
+    return removed;
+}
+
+static void wp_service_set_recovery(SC_HANDLE svc) {        /* перезапуск при падении: на этом держится самообновление службы; последнее действие повторяется */
+    static const DWORD delays[3] = { 5000, 30000, 60000 };
+    SC_ACTION act[3]; SERVICE_FAILURE_ACTIONSW fa;
+    for (int i = 0; i < 3; i++) { act[i].Type = SC_ACTION_RESTART; act[i].Delay = delays[i]; }
+    memset(&fa, 0, sizeof fa);
+    fa.dwResetPeriod = 24 * 60 * 60; fa.cActions = 3; fa.lpsaActions = act;
+    if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa)) wlog("workplace service: не удалось настроить автоперезапуск (ошибка %lu)", (unsigned long)GetLastError());
+}
+
+/* Установка/обновление службы (нужны права администратора). */
+static int wp_service_install(void) {
+    wchar_t exe[MAX_PATH], bin[MAX_PATH + 16]; SC_HANDLE scm, svc; int ok = 0;
+    if (machine_init()) mcfg_migrate_profiles();            /* машинное хранилище и перенос настроек 2.0.17 из профилей */
+    else wlog("workplace service: машинное хранилище не подготовлено — служба будет работать с настройками по умолчанию");
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
+    if (!scm) { wlog("workplace service: OpenSCManager не удался (ошибка %lu)", (unsigned long)GetLastError()); return 0; }
+    svc = OpenServiceW(scm, WP_SERVICE_NAME, SERVICE_ALL_ACCESS);
+    if (svc) wp_service_stop_wait(svc);                     /* копия в Program Files может быть занята работающей службой */
+    if (!wp_task_copy_exe(exe)) { wlog("workplace service: не удалось подготовить защищённую копию в Program Files"); if (svc) CloseServiceHandle(svc); CloseServiceHandle(scm); return 0; }
+    _snwprintf(bin, MAX_PATH + 16, L"\"%ls\" --service", exe); bin[MAX_PATH + 15] = 0;
+    if (svc) {
+        /* всегда приводим конфигурацию к эталону: путь, автозапуск, учётная запись LocalSystem */
+        if (!ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, bin, NULL, NULL, NULL, L"LocalSystem", NULL, WP_SERVICE_DISPLAY))
+            wlog("workplace service: ChangeServiceConfig не удался (ошибка %lu)", (unsigned long)GetLastError());
+    } else {
+        svc = CreateServiceW(scm, WP_SERVICE_NAME, WP_SERVICE_DISPLAY, SERVICE_ALL_ACCESS,
+                              SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                              bin, NULL, NULL, NULL, NULL, NULL);          /* учётная запись по умолчанию — LocalSystem */
+        if (!svc) wlog("workplace service: CreateService не удался (ошибка %lu)", (unsigned long)GetLastError());
+    }
+    if (svc) {
+        SERVICE_DESCRIPTIONW desc; SERVICE_STATUS st;
+        desc.lpDescription = L"Собирает диагностику компьютера (в том числе SMART диска) и отправляет в техподдержку NSKPC независимо от того, вошёл ли пользователь в Windows.";
+        ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+        wp_service_set_recovery(svc);
+        if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_STOPPED) {
+            if (!StartServiceW(svc, 0, NULL) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) wlog("workplace service: StartService не удался (ошибка %lu)", (unsigned long)GetLastError());
+        }
+        for (int i = 0; i < 60; i++) {                       /* ждём состояния RUNNING до 30 с */
+            if (QueryServiceStatus(svc, &st)) {
+                if (st.dwCurrentState == SERVICE_RUNNING) { ok = 1; break; }
+                if (st.dwCurrentState == SERVICE_STOPPED && i >= 6) break;     /* запустилась и сразу остановилась */
+            }
+            Sleep(500);
+        }
+        wlog("workplace service: служба %s", ok ? "установлена и работает (LocalSystem, автозапуск)" : "установлена, но не перешла в состояние RUNNING");
+        CloseServiceHandle(svc);
+    }
     CloseServiceHandle(scm);
-    return exists;
+    return ok;
+}
+
+/* ------------------------------------------------------------ состояние службы */
+int workplace_service_state(void) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc; int r = WPS_UNKNOWN;
+    if (!scm) return WPS_UNKNOWN;
+    svc = OpenServiceW(scm, WP_SERVICE_NAME, SERVICE_QUERY_STATUS);
+    if (!svc) r = (GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST) ? WPS_NONE : WPS_UNKNOWN;
+    else {
+        SERVICE_STATUS st;
+        if (QueryServiceStatus(svc, &st))
+            r = st.dwCurrentState == SERVICE_RUNNING ? WPS_RUNNING : st.dwCurrentState == SERVICE_STOPPED ? WPS_STOPPED
+              : st.dwCurrentState == SERVICE_START_PENDING ? WPS_START_PENDING : st.dwCurrentState == SERVICE_STOP_PENDING ? WPS_STOP_PENDING : WPS_OTHER;
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return r;
+}
+int workplace_tasks_installed(void) { int s = workplace_service_state(); return s != WPS_NONE && s != WPS_UNKNOWN; }
+unsigned long workplace_service_pid(void) {
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc; unsigned long pid = 0;
+    if (!scm) return 0;
+    svc = OpenServiceW(scm, WP_SERVICE_NAME, SERVICE_QUERY_STATUS);
+    if (svc) {
+        SERVICE_STATUS_PROCESS ssp; DWORD need = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (LPBYTE)&ssp, sizeof ssp, &need)) pid = (unsigned long)ssp.dwProcessId;
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return pid;
+}
+int workplace_service_try_start(unsigned long *err) {         /* запуск штатным способом с правами текущего пользователя; 1 = команда принята */
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), svc; int ok = 0;
+    if (err) *err = 0;
+    if (!scm) { if (err) *err = GetLastError(); return 0; }
+    svc = OpenServiceW(scm, WP_SERVICE_NAME, SERVICE_START | SERVICE_QUERY_STATUS);
+    if (!svc) { if (err) *err = GetLastError(); CloseServiceHandle(scm); return 0; }
+    ok = StartServiceW(svc, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
+    if (!ok && err) *err = GetLastError();
+    CloseServiceHandle(svc); CloseServiceHandle(scm);
+    return ok;
+}
+int workplace_service_wait_running(unsigned long ms) {        /* 1 = RUNNING */
+    DWORD t0 = GetTickCount();
+    for (;;) {
+        int s = workplace_service_state();
+        if (s == WPS_RUNNING) return 1;
+        if (s == WPS_NONE || (s == WPS_STOPPED && GetTickCount() - t0 > 3000)) return 0;
+        if (GetTickCount() - t0 >= ms) return 0;
+        Sleep(300);
+    }
+}
+
+int workplace_teardown_main(void) {
+    if (!wp_is_admin()) { wlog("workplace teardown: нет прав администратора"); return 1; }
+    int ok = wp_service_remove();
+    wp_remove_legacy_tasks(1);
+    wlog("workplace teardown: служба %s (машинные настройки и журналы сохранены)", ok ? "удалена" : "не удалось удалить");
+    return ok ? 0 : 3;
 }
 
 int workplace_request_network_repair(void) {
@@ -569,57 +635,207 @@ int workplace_request_network_repair(void) {
         CloseServiceHandle(svc);
     }
     CloseServiceHandle(scm);
-    dlog("network repair request via service: %s", ok ? "sent" : "service unavailable");
+    wlog("network repair request via service: %s", ok ? "sent" : "service unavailable");
     return ok;
 }
 
-int workplace_teardown_main(void) {
-    if (!wp_is_admin()) { dlog("workplace teardown: нет прав администратора"); return 1; }
-    int ok = wp_service_remove();
-    wp_remove_legacy_tasks();
-    dlog("workplace teardown: служба %s", ok ? "удалена" : "не удалось удалить");
-    return ok ? 0 : 3;
-}
-
-int workplace_request_teardown_elevation(void) {
-    wchar_t exe[MAX_PATH]; if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 0;
-    SHELLEXECUTEINFOW sei; memset(&sei, 0, sizeof sei);
-    sei.cbSize = sizeof sei; sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-    sei.lpVerb = L"runas"; sei.lpFile = exe; sei.lpParameters = L"--teardown"; sei.nShow = SW_HIDE;
-    if (!ShellExecuteExW(&sei)) { dlog("workplace teardown: пользователь отклонил UAC или ошибка (code %lu)", (unsigned long)GetLastError()); return 0; }
-    if (sei.hProcess) { WaitForSingleObject(sei.hProcess, 20000); CloseHandle(sei.hProcess); }
-    return 1;
-}
-
-/* ------------------------------------------------------------ сама служба (SERVICE_WIN32_OWN_PROCESS, SYSTEM) ---
- * Работает постоянно (не как задачи планировщика раньше), сама решает, когда собирать и отправлять
- * отчёт, сверяясь с настройками ТОГО, кто сейчас вошёл в систему локально (через кратковременный
- * impersonation активной консольной сессии — стандартный приём, не повышение прав, а наоборот,
- * временное ограничение токена SYSTEM до токена вошедшего пользователя, только чтобы прочитать
- * правильный settings.dat). Сам сбор/отправка (wp_thread_impl) всё равно идёт в новом потоке,
- * который наследует токен процесса (SYSTEM), а не impersonation — то есть с полными правами. */
+/* ------------------------------------------------------------ сама служба (SERVICE_WIN32_OWN_PROCESS, LocalSystem) ---
+ * Планировщик работает по часам компьютера и сохранённому состоянию (State\state.dat), а не по ожиданию внутри цикла:
+ *   startup — при старте службы (с паузой WP_STARTUP_DELAY_SEC; не повторяется при перезапуске службы раньше чем через 10 минут);
+ *   daily   — один раз в сутки не раньше 12:00 по локальному времени (если ПК был выключен в 12:00 — сразу после включения, но не
+ *             повторно, если в этот день после 12:00 уже ушёл любой автоматический отчёт);
+ *   30min   — если с последней успешной автоматической отправки прошло 30 минут.
+ * Неудачные попытки повторяются с нарастающей паузой (1, 2, 5, 10, 15, 30 мин); отчёт «при включении» и ручной отчёт при временной
+ * ошибке остаются в очереди (pending) и переживают перезагрузку/перезапуск службы. Постоянные ошибки (HTTP 4xx, кроме 408/429)
+ * не повторяются чаще раза в 6 часов. Сбор и отправка идут в рабочем потоке, цикл службы не блокируется. */
 static SERVICE_STATUS_HANDLE g_svc_handle;
 static HANDLE g_svc_stop_event;
 static HANDLE g_svc_repair_event;
-static void wp_service_tick(wp_mode_t m, int force) {
-    DWORD sid = WTSGetActiveConsoleSessionId();
-    HANDLE tok = NULL;
-    if (sid == 0xFFFFFFFFu) { dlog("service tick(%d): нет активной консольной сессии — отчёт пропущен", (int)m); return; }   /* никто не вошёл локально — настройки спросить не у кого */
-    if (!WTSQueryUserToken(sid, &tok)) { dlog("service tick(%d): WTSQueryUserToken не удалось (сессия %lu, ошибка %lu) — вошедшего пользователя нет, отчёт пропущен", (int)m, (unsigned long)sid, (unsigned long)GetLastError()); return; }
-    if (ImpersonateLoggedOnUser(tok)) {
-        cfg_load();                                       /* теперь это settings.dat вошедшего пользователя */
-        if (workplace_mode_enabled(m)) workplace_maybe_send(force);
-        else dlog("service tick(%d): режим выключен в настройках пользователя — отчёт не нужен", (int)m);
-        RevertToSelf();
-    } else dlog("service tick(%d): ImpersonateLoggedOnUser не удалось (ошибка %lu)", (int)m, (unsigned long)GetLastError());
-    CloseHandle(tok);
+
+typedef struct { unsigned id; int running; int phase; int kind; WpRunResult res; } WpJobRec;
+typedef struct { unsigned id; int kind; int allow_partial; } WpJobArg;
+static CRITICAL_SECTION g_sc_cs;
+static WpJobRec g_cur, g_last;
+static unsigned g_job_seq;
+static HANDLE g_job_thread;
+static WpState g_state;
+static long long g_last_manual_done;
+static volatile LONG g_restart_pending, g_upd_running;
+static int g_prev_ident = -1, g_prev_mon = -1;
+
+static int wp_backoff_sec(int tries) { static const int b[6] = { 60, 120, 300, 600, 900, 1800 }; int i = tries - 1; if (i < 0) i = 0; if (i > 5) i = 5; return b[i]; }
+static void svc_progress(void *ud, int phase) { (void)ud; EnterCriticalSection(&g_sc_cs); g_cur.phase = phase; LeaveCriticalSection(&g_sc_cs); }
+
+static void svc_job_done(unsigned id, int kind, const WpRunResult *r) {
+    long long now = (long long)time(NULL);
+    EnterCriticalSection(&g_sc_cs);
+    g_last.id = id; g_last.kind = kind; g_last.phase = WPP_DONE; g_last.running = 0; g_last.res = *r;
+    g_cur.running = 0; g_cur.phase = WPP_DONE;
+    switch (r->result) {
+    case WPR_OK:
+        if (kind != WPK_MANUAL) { g_state.ok_auto = now; g_state.auto_tries = 0; g_state.auto_next = 0; if (kind == WPK_STARTUP) g_state.ok_startup = now; }
+        else g_state.ok_manual = now;      /* ручная отправка расписание автоматических отчётов не сдвигает */
+        if (g_state.pend_kind[0]) { wlog("scheduler: отложенный отчёт '%s' снят — отчёт доставлен", g_state.pend_kind); g_state.pend_kind[0] = 0; g_state.pend_tries = 0; }
+        break;
+    case WPR_TRANSIENT: case WPR_COLLECT_FAIL: case WPR_BUSY:
+        if (kind == WPK_STARTUP || kind == WPK_MANUAL) {
+            const char *nm = wpr_kind_name((wp_kind_t)kind);
+            if (strcmp(g_state.pend_kind, nm) != 0) { str_copy(g_state.pend_kind, sizeof g_state.pend_kind, nm); g_state.pend_created = now; g_state.pend_tries = 0; }
+            g_state.pend_tries++; g_state.pend_next = now + wp_backoff_sec(g_state.pend_tries);
+            wlog("scheduler: отчёт '%s' не доставлен (%s), повтор через %d с (попытка %d), задание сохранено", nm, r->reason, wp_backoff_sec(g_state.pend_tries), g_state.pend_tries);
+        } else {
+            g_state.auto_tries++; g_state.auto_next = now + wp_backoff_sec(g_state.auto_tries);
+            wlog("scheduler: отчёт '%s' не доставлен (%s), повтор через %d с (попытка %d)", wpr_kind_name((wp_kind_t)kind), r->reason, wp_backoff_sec(g_state.auto_tries), g_state.auto_tries);
+        }
+        break;
+    case WPR_PERMANENT:
+        if (kind == WPK_STARTUP || kind == WPK_MANUAL) { if (strcmp(g_state.pend_kind, wpr_kind_name((wp_kind_t)kind)) == 0) { g_state.pend_kind[0] = 0; g_state.pend_tries = 0; } }
+        if (kind != WPK_MANUAL) g_state.auto_next = now + WP_PERM_RETRY_SEC;
+        wlog("scheduler: постоянная ошибка отправки (%s) — повторы остановлены%s", r->reason, kind != WPK_MANUAL ? ", следующая попытка не раньше чем через 6 часов" : "");
+        break;
+    case WPR_NOT_IDENTIFIED:
+        if (kind != WPK_MANUAL) g_state.auto_next = now + 300;
+        break;
+    case WPR_SKIPPED:
+        if (kind == WPK_STARTUP && strcmp(g_state.pend_kind, "startup") == 0) { g_state.pend_kind[0] = 0; g_state.pend_tries = 0; }
+        break;
+    default: break;                                          /* WPR_CANCELLED: остановка службы, состояние не меняем */
+    }
+    if (kind == WPK_MANUAL) g_last_manual_done = now;
+    wpst_save(WPC_SYSTEM, &g_state);
+    LeaveCriticalSection(&g_sc_cs);
+}
+
+static DWORD WINAPI svc_job_thread(LPVOID p) {
+    WpJobArg a = *(WpJobArg *)p; WpRunOpts o; WpRunResult r;
+    free(p);
+    memset(&o, 0, sizeof o);
+    o.kind = (wp_kind_t)a.kind; o.ctx = WPC_SYSTEM; o.progress = svc_progress; o.cancel = g_svc_stop_event; o.allow_partial = a.allow_partial;
+    wpr_run(&o, &r);
+    svc_job_done(a.id, a.kind, &r);
+    return 0;
+}
+/* 1 = запущено, 0 = уже идёт другое задание (*id — его номер), -1 = ошибка */
+static int svc_job_start(int kind, int allow_partial, unsigned *id) {
+    WpJobArg *a; HANDLE th; unsigned my;
+    EnterCriticalSection(&g_sc_cs);
+    if (g_cur.running) { if (id) *id = g_cur.id; LeaveCriticalSection(&g_sc_cs); return 0; }
+    a = (WpJobArg *)malloc(sizeof *a);
+    if (!a) { LeaveCriticalSection(&g_sc_cs); return -1; }
+    my = ++g_job_seq; a->id = my; a->kind = kind; a->allow_partial = allow_partial;
+    memset(&g_cur, 0, sizeof g_cur); g_cur.id = my; g_cur.running = 1; g_cur.kind = kind; g_cur.phase = WPP_IDLE;
+    if (g_job_thread) { CloseHandle(g_job_thread); g_job_thread = NULL; }
+    th = CreateThread(NULL, 512 * 1024, svc_job_thread, a, 0, NULL);
+    if (!th) { g_cur.running = 0; free(a); LeaveCriticalSection(&g_sc_cs); wlog("scheduler: не удалось создать поток отчёта (ошибка %lu)", (unsigned long)GetLastError()); return -1; }
+    g_job_thread = th;
+    if (id) *id = my;
+    LeaveCriticalSection(&g_sc_cs);
+    return 1;
+}
+
+static int daily_due(long long now, long long ok_auto) {
+    time_t t = (time_t)now, noon; struct tm lt, *pl = localtime(&t);
+    if (!pl) return 0;
+    lt = *pl;
+    if (lt.tm_hour < 12) return 0;
+    lt.tm_hour = 12; lt.tm_min = 0; lt.tm_sec = 0; lt.tm_isdst = -1;
+    noon = mktime(&lt);
+    if (noon == (time_t)-1) return 0;
+    return ok_auto < (long long)noon;       /* после 12:00 сегодня автоматического отчёта ещё не было */
+}
+
+static void svc_tick(void) {
+    long long now = (long long)time(NULL), ok_auto, auto_next;
+    int busy, ident, mon, kind = -1, partial = 0;
+    EnterCriticalSection(&g_sc_cs); busy = g_cur.running; LeaveCriticalSection(&g_sc_cs);
+    if (busy) return;
+    ident = workplace_identified();
+    if (ident != g_prev_ident) { wlog(ident ? "tick: computer_info.json найден — отчёты разрешены" : "tick: computer_info.json не найден или не заполнен — отчёты не отправляются"); g_prev_ident = ident; }
+    if (!ident) return;
+    mon = workplace_monitor_enabled();
+    if (mon != g_prev_mon) { char sum[240]; mcfg_summary(sum, sizeof sum); wlog("tick: мониторинг %s; настройки: %s", mon ? "включён" : "выключен", sum); g_prev_mon = mon; }
+
+    EnterCriticalSection(&g_sc_cs);
+    if (g_state.pend_kind[0]) {                              /* отложенный отчёт (startup/manual): доставить, когда придёт время */
+        int is_manual = strcmp(g_state.pend_kind, "manual") == 0;
+        long long age = now - g_state.pend_created;
+        if (age > (is_manual ? 2 * 3600 : 24 * 3600) || g_state.pend_tries > 30) {
+            wlog("scheduler: отложенный отчёт '%s' устарел (возраст %lld с, попыток %d) — снят", g_state.pend_kind, age, g_state.pend_tries);
+            g_state.pend_kind[0] = 0; g_state.pend_tries = 0; wpst_save(WPC_SYSTEM, &g_state);
+        } else if (!is_manual && (!mon || !workplace_mode_enabled(WP_MODE_STARTUP))) {
+            wlog("scheduler: режим 'при включении' выключен — отложенный стартовый отчёт снят");
+            g_state.pend_kind[0] = 0; g_state.pend_tries = 0; wpst_save(WPC_SYSTEM, &g_state);
+        } else if (now >= g_state.pend_next) {
+            kind = is_manual ? WPK_MANUAL : WPK_STARTUP; partial = is_manual || g_state.pend_tries >= 3;
+        }
+    }
+    ok_auto = g_state.ok_auto; auto_next = g_state.auto_next;
+    /* пока ждёт своей очереди свежий стартовый отчёт (пауза после запуска службы) — другие автоматические отчёты не запускаем, чтобы не было дубля */
+    if (kind < 0 && strcmp(g_state.pend_kind, "startup") == 0 && g_state.pend_tries == 0) { LeaveCriticalSection(&g_sc_cs); return; }
+    if (kind < 0 && mon && now >= auto_next) {
+        if (workplace_mode_enabled(WP_MODE_DAILY) && daily_due(now, ok_auto)) kind = WPK_DAILY;
+        else if (workplace_mode_enabled(WP_MODE_30MIN) && now - ok_auto >= 30 * 60) kind = WPK_30MIN;
+        if (kind >= 0) partial = g_state.auto_tries >= 3;
+    }
+    LeaveCriticalSection(&g_sc_cs);
+    if (kind >= 0) {
+        unsigned id = 0;
+        wlog("tick: причина запуска отчёта — %s", wpr_kind_name((wp_kind_t)kind));
+        svc_job_start(kind, partial, &id);
+    }
+}
+
+static void svc_boot_init(void) {
+    long long now = (long long)time(NULL);
+    wpst_load(WPC_SYSTEM, &g_state);
+    if (g_state.ok_auto > now + 300 || g_state.ok_startup > now + 300 || g_state.ok_manual > now + 300) {
+        wlog("scheduler: сохранённые отметки времени в будущем (часы компьютера переведены назад) — сброс");
+        g_state.ok_auto = g_state.ok_startup = g_state.ok_manual = 0; g_state.auto_next = 0;
+    }
+    if (strcmp(g_state.pend_kind, "manual") == 0) { wlog("scheduler: ручной отчёт прошлого сеанса не доставлялся — снят (пользователь повторит при необходимости)"); g_state.pend_kind[0] = 0; g_state.pend_tries = 0; }
+    if (!workplace_monitor_enabled()) { wlog("startup: мониторинг выключен — стартовый отчёт не нужен"); g_state.pend_kind[0] = 0; }
+    else if (!workplace_mode_enabled(WP_MODE_STARTUP)) { wlog("startup: режим 'при включении компьютера' выключен — стартовый отчёт не нужен"); g_state.pend_kind[0] = 0; }
+    else if (g_state.ok_startup && now - g_state.ok_startup < WP_STARTUP_DEDUP_SEC) { wlog("startup: стартовый отчёт уже отправлялся %lld с назад — повтор не нужен", now - g_state.ok_startup); g_state.pend_kind[0] = 0; }
+    else if (strcmp(g_state.pend_kind, "startup") == 0) wlog("startup: не доставленный стартовый отчёт с прошлого запуска остаётся в очереди (попыток %d)", g_state.pend_tries);
+    else {
+        str_copy(g_state.pend_kind, sizeof g_state.pend_kind, "startup"); g_state.pend_created = now; g_state.pend_tries = 0; g_state.pend_next = now + WP_STARTUP_DELAY_SEC;
+        wlog("startup: стартовый отчёт запланирован через %d с", WP_STARTUP_DELAY_SEC);
+    }
+    wpst_save(WPC_SYSTEM, &g_state);
+}
+
+/* ---- IPC: операции, которые видит клиент (GUI) ---- */
+static int ipc_start_manual(unsigned *id, int *retry_after) {
+    long long now = (long long)time(NULL); int rc;
+    if (!workplace_identified()) { wlog("ipc: ручной отчёт отклонён — нет computer_info.json"); return WPI_REFUSED; }
+    EnterCriticalSection(&g_sc_cs);
+    if (g_last_manual_done && now >= g_last_manual_done && now - g_last_manual_done < WP_MANUAL_COOLDOWN_SEC && !g_cur.running) {
+        *retry_after = WP_MANUAL_COOLDOWN_SEC - (int)(now - g_last_manual_done);
+        LeaveCriticalSection(&g_sc_cs);
+        return WPI_COOLDOWN;
+    }
+    LeaveCriticalSection(&g_sc_cs);
+    rc = svc_job_start(WPK_MANUAL, 1, id);
+    if (rc == 1) { wlog("ipc: ручной отчёт принят, задание %u", *id); return WPI_STARTED; }
+    if (rc == 0) { wlog("ipc: отчёт уже собирается/отправляется (задание %u) — ручной запрос присоединён к нему", *id); return WPI_BUSY; }
+    return WPI_REFUSED;
+}
+static void ipc_get_status(unsigned id, WpIpcStatus *st) {
+    EnterCriticalSection(&g_sc_cs);
+    if (g_cur.id == id && g_cur.running) { st->known = 1; st->phase = g_cur.phase; st->result = 0; }
+    else if (g_last.id == id && id) {
+        st->known = 1; st->phase = WPP_DONE; st->result = g_last.res.result; st->http = g_last.res.http;
+        str_copy(st->reason, sizeof st->reason, g_last.res.reason);
+    }
+    st->id = id;
+    LeaveCriticalSection(&g_sc_cs);
 }
 
 static DWORD WINAPI wp_svc_ctrl(DWORD ctrl, DWORD event_type, LPVOID event_data, LPVOID context) {
     (void)event_type; (void)event_data; (void)context;
     if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
         SERVICE_STATUS st; memset(&st, 0, sizeof st);
-        st.dwServiceType = SERVICE_WIN32_OWN_PROCESS; st.dwCurrentState = SERVICE_STOP_PENDING; st.dwWaitHint = 5000;
+        st.dwServiceType = SERVICE_WIN32_OWN_PROCESS; st.dwCurrentState = SERVICE_STOP_PENDING; st.dwWaitHint = 15000;
         SetServiceStatus(g_svc_handle, &st);
         if (g_svc_stop_event) SetEvent(g_svc_stop_event);
         return NO_ERROR;
@@ -629,80 +845,246 @@ static DWORD WINAPI wp_svc_ctrl(DWORD ctrl, DWORD event_type, LPVOID event_data,
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
+#ifndef NO_SVC_SELFUPDATE
+/* Самообновление службы идёт в отдельном потоке: скачивание не задерживает планировщик отчётов. */
+static DWORD WINAPI svc_upd_thread(LPVOID p) {
+    (void)p;
+    wlog("update: проверка обновления службы");
+    if (upd_service_update()) { wlog("update: файл службы заменён — перезапуск службы после завершения текущего отчёта"); InterlockedExchange(&g_restart_pending, 1); }
+    InterlockedExchange(&g_upd_running, 0);
+    return 0;
+}
+#endif
+
 static void WINAPI wp_svc_main(DWORD argc, LPWSTR *argv) {
+    SERVICE_STATUS st; WpIpcOps ops; long long next_upd; int mok;
     (void)argc; (void)argv;
-    SERVICE_STATUS st; memset(&st, 0, sizeof st);
-    st.dwServiceType = SERVICE_WIN32_OWN_PROCESS; st.dwControlsAccepted = 0; st.dwCurrentState = SERVICE_START_PENDING; st.dwWaitHint = 5000;
+    memset(&st, 0, sizeof st);
+    st.dwServiceType = SERVICE_WIN32_OWN_PROCESS; st.dwControlsAccepted = 0; st.dwCurrentState = SERVICE_START_PENDING; st.dwWaitHint = 15000;
     g_wp_service = 1;
+    log_set_machine_mode(1);                               /* журналы службы — в %ProgramData%\NSKPC\Logs, всегда включены */
     g_svc_handle = RegisterServiceCtrlHandlerExW(WP_SERVICE_NAME, wp_svc_ctrl, NULL);
-    if (!g_svc_handle) return;
+    if (!g_svc_handle) { wlog("service: RegisterServiceCtrlHandlerEx не удался (ошибка %lu)", (unsigned long)GetLastError()); return; }
     SetServiceStatus(g_svc_handle, &st);
+    InitializeCriticalSection(&g_sc_cs);
 
     g_svc_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_svc_repair_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    wp_remove_legacy_tasks();                              /* чистим задачи планировщика от версий 2.0.14 и раньше */
+    if (!g_svc_stop_event || !g_svc_repair_event) {
+        wlog("service: не удалось создать события (ошибка %lu)", (unsigned long)GetLastError());
+        st.dwCurrentState = SERVICE_STOPPED; st.dwWin32ExitCode = ERROR_NOT_ENOUGH_MEMORY; SetServiceStatus(g_svc_handle, &st);
+        return;
+    }
+    mok = machine_init();                                  /* каталоги и права; после этого журнал идёт в ProgramData */
+    wlog("=== NSKPCWorkplaceAgent: запуск, версия %s, pid %lu, учётная запись SYSTEM ===", APP_VERSION, (unsigned long)GetCurrentProcessId());
+    wlog("machine: хранилище %s", mok ? "готово (ProgramData\\NSKPC)" : "НЕ подготовлено — действуют настройки по умолчанию, состояние хранится в профиле SYSTEM");
+    if (mok) mcfg_migrate_profiles();
+    { char sum[240]; mcfg_summary(sum, sizeof sum); wlog("config: %s", sum); }
+    wlog("computer_info.json: %s", workplace_identified() ? "найден и заполнен" : "не найден или не заполнен");
 
     st.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_USER_DEFINED_CONTROL; st.dwCurrentState = SERVICE_RUNNING; st.dwWaitHint = 0;
-    SetServiceStatus(g_svc_handle, &st);
+    SetServiceStatus(g_svc_handle, &st);                   /* дальше — всё, что может занять время */
 
+    svc_boot_init();
+    ops.start_manual = ipc_start_manual; ops.get_status = ipc_get_status;
+    if (!wpipc_server_start(&ops, g_svc_stop_event)) wlog("ipc: сервер не запущен — ручная отправка через службу недоступна");
+    wp_remove_legacy_tasks(0);                             /* чистим задачи планировщика от версий 2.0.14 и раньше (один раз) */
     upd_cleanup_old();                                     /* хвосты прошлого самообновления службы (.old/.new) */
-    wp_service_tick(WP_MODE_STARTUP, 1);                    /* «при включении компьютера» */
 
-    long long last_30min = 0, last_upd = 0; int last_daily_yday = -1;
+    next_upd = (long long)time(NULL) + 120;
     for (;;) {
-        HANDLE ev[2] = { g_svc_stop_event, g_svc_repair_event };
-        DWORD wr = WaitForMultipleObjects(2, ev, FALSE, 5 * 60 * 1000);
+        HANDLE ev[2]; DWORD wr; long long now;
+        ev[0] = g_svc_stop_event; ev[1] = g_svc_repair_event;
+        wr = WaitForMultipleObjects(2, ev, FALSE, WP_TICK_MS);
         if (wr == WAIT_OBJECT_0) break;
         if (wr == WAIT_OBJECT_0 + 1) {
             int n = wp_renew_dhcp();
-            dlog("workplace service: DHCP renew requested, adapters renewed=%d", n);
+            wlog("workplace service: DHCP renew requested, adapters renewed=%d", n);
         }
-        long long now = wp_epoch();
+        now = (long long)time(NULL);
 #ifndef NO_SVC_SELFUPDATE
-        /* Самообновление службы: раз в 6 часов проверяем update.json (с проверкой подписи манифеста и SHA-256), подменяем
-         * свой exe в Program Files и завершаемся «аварийно» — SCM перезапускает службу по настроенным действиям восстановления. */
-        if (now - last_upd >= 6 * 3600 && workplace_autoupdate_enabled()) {
-            last_upd = now;
-            if (upd_service_update()) { dlog("workplace service: файл службы обновлён, перезапуск"); ExitProcess(1); }
+        /* Самообновление службы: раз в 6 часов проверяем update.json (с проверкой подписи манифеста и SHA-256), подменяем свой exe в
+         * Program Files и завершаемся «аварийно» — SCM перезапускает службу по настроенным действиям восстановления. */
+        if (now >= next_upd) {
+            if (workplace_autoupdate_enabled() && !InterlockedExchange(&g_upd_running, 1)) {
+                HANDLE ut = CreateThread(NULL, 256 * 1024, svc_upd_thread, NULL, 0, NULL);
+                if (ut) { CloseHandle(ut); next_upd = now + 6 * 3600; } else { InterlockedExchange(&g_upd_running, 0); next_upd = now + 600; }
+            } else next_upd = now + 300;
+        }
+        if (g_restart_pending) {
+            int running; EnterCriticalSection(&g_sc_cs); running = g_cur.running; LeaveCriticalSection(&g_sc_cs);
+            if (!running) { wlog("workplace service: перезапуск после обновления файла службы"); ExitProcess(1); }
         }
 #endif
-        if (now - last_30min >= 30 * 60) { wp_service_tick(WP_MODE_30MIN, 1); last_30min = now; }
-        SYSTEMTIME t; GetLocalTime(&t);
-        if (t.wHour == 12 && t.wDay != last_daily_yday) { wp_service_tick(WP_MODE_DAILY, 1); last_daily_yday = t.wDay; }
+        svc_tick();
     }
 
-    if (g_svc_repair_event) CloseHandle(g_svc_repair_event);
-    if (g_svc_stop_event) CloseHandle(g_svc_stop_event);
-    st.dwControlsAccepted = 0; st.dwCurrentState = SERVICE_STOPPED;
+    wlog("workplace service: получена команда остановки");
+    if (g_job_thread && WaitForSingleObject(g_job_thread, 8000) == WAIT_TIMEOUT) wlog("workplace service: отчёт не завершился за 8 с, служба останавливается");
+    wpipc_server_stop();
+    wlog("=== NSKPCWorkplaceAgent: остановлена ===");
+    st.dwControlsAccepted = 0; st.dwCurrentState = SERVICE_STOPPED; st.dwWaitHint = 0;
     SetServiceStatus(g_svc_handle, &st);
 }
 
 int workplace_service_run(void) {
-    SERVICE_TABLE_ENTRYW table[] = { { (LPWSTR)WP_SERVICE_NAME, wp_svc_main }, { NULL, NULL } };
-    if (!StartServiceCtrlDispatcherW(table)) { dlog("workplace service: StartServiceCtrlDispatcherW failed, GetLastError=%lu", (unsigned long)GetLastError()); return 1; }
+    SERVICE_TABLE_ENTRYW table[2];
+    table[0].lpServiceName = (LPWSTR)WP_SERVICE_NAME; table[0].lpServiceProc = wp_svc_main; table[1].lpServiceName = NULL; table[1].lpServiceProc = NULL;
+    log_set_machine_mode(1);
+    if (!StartServiceCtrlDispatcherW(table)) { wlog("workplace service: StartServiceCtrlDispatcherW failed, GetLastError=%lu", (unsigned long)GetLastError()); return 1; }
     return 0;
 }
 
-/* Вызывается из UI (форма «Настройки») сразу после изменения переключателей — применяет их,
- * если программа в данный момент имеет права администратора; иначе задачи подстроятся
- * сами при следующем сборе, выполненном с правами администратора (см. wp_collect_best). */
-void workplace_apply_schedule(void) { /* не нужно: служба сама читает настройки при каждом цикле, см. wp_service_tick() */ }
+/* Настройки применяются службой сами: она перечитывает машинный config.dat при каждом шаге планировщика. */
+void workplace_apply_schedule(void) { }
 
-/* Итог: сбор выполняет служба (SYSTEM) — права администратора у неё уже есть. Если процесс запущен без прав
- * (служба не установлена), собирается обычный отчёт без SMART с пометкой. Никаких входов под другими учётными
- * записями, паролей и задач планировщика. */
+/* ================= ручная отправка из GUI (кнопка «Отправить отчёт сейчас») =================
+ * Сценарии: служба работает -> команда SEND по Named Pipe, всю работу делает служба (SYSTEM), GUI сам ничего не собирает;
+ * служба остановлена -> штатный запуск (при нехватке прав — один UAC); службы нет -> предложить установку (один UAC);
+ * отказ/ошибка -> резервная отправка из GUI от имени пользователя тем же движком wpr_run (collect_mode = "user"). */
+typedef struct { WpManualProgress cb; void *ud; } WpProgCtx;
+static void wpm_ph(WpManualProgress cb, void *ud, int ph) { if (cb) cb(ud, ph); }
+static void wpm_user_progress(void *ud, int phase) {
+    WpProgCtx *c = (WpProgCtx *)ud;
+    if (!c->cb) return;
+    if (phase == WPP_COLLECTING) c->cb(c->ud, WPM_PH_COLLECT); else if (phase == WPP_SENDING) c->cb(c->ud, WPM_PH_SEND);
+}
+static void wpm_on_started(void *ud) { WpProgCtx *c = (WpProgCtx *)ud; wpm_ph(c->cb, c->ud, WPM_PH_INSTALL); }
+
+/* 1 = ответ службы получен (результат в out), -1 = службы по пайпу достучаться не удалось */
+static int wpm_ipc_send(WpManualProgress cb, void *ud, WpManualResult *out) {
+    char resp[200], reason[32]; unsigned id = 0; int fails = 0; DWORD t0;
+    if (!wpipc_request("SEND", resp, sizeof resp, 8000)) { wlog("manual: служба не отвечает по Named Pipe"); return -1; }
+    if (sscanf(resp, "STARTED %u", &id) != 1 && sscanf(resp, "BUSY %u", &id) != 1) {
+        out->outcome = WPM_OUT_FAILED; out->via = 0;
+        if (strncmp(resp, "COOLDOWN", 8) == 0) { str_copy(out->reason, sizeof out->reason, "cooldown"); return 1; }
+        if (strncmp(resp, "REFUSED", 7) == 0) { str_copy(out->reason, sizeof out->reason, "no_info"); return 1; }
+        wlog("manual: неожиданный ответ службы"); return -1;
+    }
+    wlog("manual: служба приняла команду, задание %u", id);
+    t0 = GetTickCount();
+    for (;;) {
+        char cmd[40], st[200]; unsigned sid = 0; int known = 0, phase = 0, result = 0, http = 0;
+        Sleep(700);
+        out->outcome = WPM_OUT_FAILED; out->via = 0;
+        if (GetTickCount() - t0 > 360000) { str_copy(out->reason, sizeof out->reason, "timeout"); return 1; }
+        _snprintf(cmd, sizeof cmd, "STATUS %u", id); cmd[sizeof cmd - 1] = 0;
+        if (!wpipc_request(cmd, st, sizeof st, 5000)) { if (++fails >= 5) { str_copy(out->reason, sizeof out->reason, "service_lost"); wlog("manual: связь со службой потеряна"); return 1; } continue; }
+        fails = 0; reason[0] = 0;
+        if (sscanf(st, "STATE %u %d %d %d %d %31s", &sid, &known, &phase, &result, &http, reason) < 5) { str_copy(out->reason, sizeof out->reason, "protocol"); return 1; }
+        if (!known) { str_copy(out->reason, sizeof out->reason, "service_restarted"); return 1; }
+        if (phase == WPP_COLLECTING) wpm_ph(cb, ud, WPM_PH_COLLECT); else if (phase == WPP_SENDING) wpm_ph(cb, ud, WPM_PH_SEND);
+        if (phase == WPP_DONE) {
+            out->http = http;
+            if (result == WPR_OK) { out->outcome = WPM_OUT_OK_SYSTEM; str_copy(out->reason, sizeof out->reason, "ok"); }
+            else {
+                str_copy(out->reason, sizeof out->reason, strcmp(reason, "-") ? reason : "unknown");
+                out->retry = (result == WPR_TRANSIENT || result == WPR_COLLECT_FAIL || result == WPR_BUSY);
+            }
+            wlog("manual: результат службы: result=%d reason=%s http=%d", result, out->reason, http);
+            return 1;
+        }
+    }
+}
+static void wpm_run_user(int fallback, WpManualProgress cb, void *ud, WpManualResult *out) {
+    WpRunOpts o; WpRunResult r; WpProgCtx pc; pc.cb = cb; pc.ud = ud;
+    memset(&o, 0, sizeof o);
+    o.kind = WPK_MANUAL; o.ctx = wp_is_admin() ? WPC_ADMIN : WPC_USER; o.progress = wpm_user_progress; o.ud = &pc; o.allow_partial = 1;
+    wlog("manual: резервная отправка из GUI (режим %s, причина перехода=%d)", wpr_ctx_name(o.ctx), fallback);
+    wpr_run(&o, &r);
+    out->via = (o.ctx == WPC_ADMIN) ? 2 : 1; out->fallback = fallback; out->http = r.http; out->smart_missing = r.st.smart_missing;
+    str_copy(out->reason, sizeof out->reason, r.reason);
+    out->outcome = (r.result == WPR_OK) ? WPM_OUT_OK_USER : WPM_OUT_FAILED;
+}
+
+void workplace_manual_report(int stage, int fb, WpManualProgress cb, void *ud, WpManualResult *out) {
+    WpProgCtx pc; pc.cb = cb; pc.ud = ud;
+    memset(out, 0, sizeof *out);
+    out->outcome = WPM_OUT_FAILED; str_copy(out->reason, sizeof out->reason, "unknown");
+    wlog("manual: запрос ручной отправки из GUI, этап=%d, pid=%lu, администратор=%d", stage, (unsigned long)GetCurrentProcessId(), wp_is_admin());
+
+    if (stage == WPM_STAGE_USER) { wpm_run_user(fb, cb, ud, out); return; }
+
+    if (stage == WPM_STAGE_AUTO) {
+        int st;
+        wpm_ph(cb, ud, WPM_PH_CHECK);
+        if (!workplace_identified()) { str_copy(out->reason, sizeof out->reason, "no_info"); wlog("manual: нет computer_info.json — отправка невозможна"); return; }
+        st = workplace_service_state();
+        if (st == WPS_START_PENDING || st == WPS_STOP_PENDING) {                  /* дождёмся определённого состояния */
+            for (int i = 0; i < 40 && (st == WPS_START_PENDING || st == WPS_STOP_PENDING); i++) { Sleep(500); st = workplace_service_state(); }
+        }
+        wlog("manual: состояние службы NSKPCWorkplaceAgent = %d (0 нет, 1 остановлена, 3 работает)", st);
+        if (st == WPS_NONE) { out->outcome = WPM_OUT_NEED_INSTALL; str_copy(out->reason, sizeof out->reason, "no_service"); return; }
+        if (st == WPS_STOPPED) {
+            unsigned long err = 0;
+            if (workplace_service_try_start(&err) && workplace_service_wait_running(20000)) st = WPS_RUNNING;
+            else {
+                wlog("manual: служба остановлена, запустить без прав администратора не удалось (ошибка %lu)", err);
+                out->outcome = WPM_OUT_NEED_START; str_copy(out->reason, sizeof out->reason, "service_stopped"); return;
+            }
+        }
+        if (st == WPS_RUNNING) {
+            wpm_ph(cb, ud, WPM_PH_SVC_RUNNING);
+            if (wpm_ipc_send(cb, ud, out) > 0) return;
+            out->outcome = WPM_OUT_NEED_UPDATE; str_copy(out->reason, sizeof out->reason, "ipc_unavailable");     /* старая версия службы или пайп недоступен */
+            return;
+        }
+        str_copy(out->reason, sizeof out->reason, "service_state");
+        return;
+    }
+
+    /* WPM_STAGE_ELEVATE: один запрос UAC -> --setup (установка/обновление/запуск службы) -> команда службе; при любой неудаче — резервный режим */
+    {
+        WpElevResult er; int fallback = WPM_FB_INSTALL_FAILED, sent = 0;
+        wpm_ph(cb, ud, WPM_PH_ELEVATE);
+        workplace_elevate(L"--setup", 120000, wpm_on_started, &pc, &er);
+        if (er.uac_denied) fallback = WPM_FB_UAC_DENIED;
+        else if (er.started && workplace_service_wait_running(30000)) {
+            wpm_ph(cb, ud, WPM_PH_SVC_RUNNING);
+            for (int i = 0; i < 12 && !sent; i++) {                              /* пайп поднимается чуть позже статуса RUNNING */
+                if (wpm_ipc_send(cb, ud, out) > 0) sent = 1; else Sleep(500);
+            }
+            if (sent) return;
+        }
+        wlog("manual: через службу отправить не удалось (UAC отклонён=%d, запущено=%d, код=%ld) — резервный режим", er.uac_denied, er.started, (long)er.exit_code);
+        wpm_run_user(fallback, cb, ud, out);
+    }
+}
+
+/* ------------------------------------------------------------ резервная автоматическая отправка из трея (когда службы нет или она не работает) */
+static volatile LONG g_fb_busy;
+static DWORD WINAPI wp_fb_thread(LPVOID p) {
+    WpRunOpts o; WpRunResult r;
+    memset(&o, 0, sizeof o);
+    o.kind = (wp_kind_t)(INT_PTR)p; o.ctx = wp_is_admin() ? WPC_ADMIN : WPC_USER; o.allow_partial = 1;
+    wpr_run(&o, &r);
+    InterlockedExchange(&g_fb_busy, 0);
+    return 0;
+}
+int workplace_maybe_send_kind(int kind) {
+    int st; HANDLE h; const char *kn = wpr_kind_name((wp_kind_t)kind);
+    if (!workplace_identified()) { wlog("tray[%s]: машина не учтена (нет заполненного computer_info.json) — отчёт не отправляется", kn); return 0; }
+    if (!workplace_monitor_enabled()) { wlog("tray[%s]: мониторинг выключен в настройках — отчёт не отправляется", kn); return 0; }
+    st = workplace_service_state();
+    if (st == WPS_RUNNING || st == WPS_START_PENDING) { wlog("tray[%s]: служба работает — отчёт отправляет служба, а не трей", kn); return 0; }
+    if (InterlockedExchange(&g_fb_busy, 1)) return 0;
+    h = CreateThread(NULL, 512 * 1024, wp_fb_thread, (LPVOID)(INT_PTR)kind, 0, NULL);
+    if (!h) { InterlockedExchange(&g_fb_busy, 0); return 1; }
+    CloseHandle(h);
+    return 0;
+}
+int workplace_maybe_send(int force) { (void)force; return workplace_maybe_send_kind(WPK_STARTUP); }
+
 /* ------------------------------------------------------------------------------------------------------------
  * Первый запуск: установка службы.
- * - Если процесс уже администратор (например, запущен из инструмент развёртывания, через RMM/GPO или вручную «Запуск от
+ * - Если процесс уже администратор (например, запущен из инструмента развёртывания, через RMM/GPO или вручную «Запуск от
  *   имени администратора») — ставим службу молча, без лишних вопросов.
  * - Если нет — НИКАКОГО скрытого входа под чужой учётной записью. Один раз (маркер до показа диалога — если
  *   пользователь закрыл программу, не ответив, второй раз не спросим в эту же сессию, но спросим в следующий
  *   видимый запуск) показываем обычный диалог согласия и, если да, вызываем workplace_request_setup_elevation()
  *   — тот же код, что и кнопка в настройках: Windows сама покажет стандартный запрос UAC с реальными правами
  *   администратора. Пароль программе не известен и не нужен.
- * - allow_prompt=0 для тихих/фоновых запусков (автозагрузка, --tray, --after-update) — не беспокоим диалогом,
- *   спросим при следующем обычном запуске. Установка от администратора при этом всё равно происходит, видимость
- *   запуска на неё не влияет. */
+ * - allow_prompt=0 для тихих/фоновых запусков (автозагрузка, --tray, --after-update) — не беспокоим диалогом. */
 void workplace_first_run_setup(int allow_prompt) {
     if (workplace_tasks_installed()) return;
     if (wp_is_admin()) { wp_service_install(); return; }
@@ -718,74 +1100,22 @@ void workplace_first_run_setup(int allow_prompt) {
     if (yes) workplace_request_setup_elevation();
 }
 
-static int wp_collect_best(char **json, size_t *len) {
-    if (!wp_collect_json(json, len)) return 0;
-    if (g_wp_service || wp_is_admin()) wp_tag(json, len, "admin", g_wp_service ? "сбор выполнен службой NSKPC (SYSTEM)" : "программа запущена с правами администратора");
-    else wp_tag(json, len, "user", "служба не установлена: сбор без прав администратора, SMART недоступен");
-    return 1;
-}
-
-/* --setup: вызывается один раз инструментом развёртывания (GPO/RMM/установщик), который сам
- * уже работает с правами администратора в момент раскладки computer_info.json и exe на машину.
- * Никакого пароля, никакой отдельной учётки, никакого обхода UAC — обычная проверка "у нас есть
- * права администратора прямо сейчас?" плюс проверка, что машина учтена. */
+/* --setup: вызывается инструментом развёртывания (GPO/RMM/установщик) или GUI через UAC — процесс уже с правами администратора.
+ * Проверяет, что машина учтена (computer_info.json), и ставит/обновляет и запускает службу. 0 = ок, 1 = нет прав, 2 = не учтена, 3 = ошибка SCM. */
 int workplace_setup_main(void) {
-    if (!wp_is_admin()) { dlog("workplace setup: нет прав администратора — запустите развёртывание от имени администратора"); return 1; }
-    if (!workplace_identified()) { dlog("workplace setup: computer_info.json не найден/не заполнен — служба не ставится"); return 2; }
+    if (!wp_is_admin()) { wlog("workplace setup: нет прав администратора — запустите развёртывание от имени администратора"); return 1; }
+    if (!workplace_identified()) { wlog("workplace setup: computer_info.json не найден/не заполнен — служба не ставится"); return 2; }
     int ok = wp_service_install();
-    dlog("workplace setup: служба %s", ok ? "установлена и запущена" : "ошибка установки");
+    wlog("workplace setup: служба %s", ok ? "установлена и запущена" : "ошибка установки/запуска");
     return ok ? 0 : 3;
 }
 
-/* Эта задача выполняется от SYSTEM, у которого свой (пустой) профиль — настройки мониторинга лежат
- * в settings.dat вошедшего в систему пользователя. Чтобы их увидеть, ненадолго занимаем личность
- * активного пользователя консольной сессии (стандартный приём для служб/задач SYSTEM, не имеет
- * отношения к повышению прав — наоборот, временно их только ограничивает). */
-static int wp_monitor_enabled_for_system_task(void) {
-    DWORD sid = WTSGetActiveConsoleSessionId();
-    HANDLE tok = NULL;
-    int enabled = 1;                                               /* нет сессии — не блокируем уже созданную задачу */
-    if (sid == 0xFFFFFFFFu) return enabled;
-    if (!WTSQueryUserToken(sid, &tok)) return enabled;
-    if (ImpersonateLoggedOnUser(tok)) {
-        cfg_load();                                                /* перечитать settings.dat под личностью пользователя */
-        /* --wpreport обслуживает обе задачи (ONLOGON и DAILY) одной и той же командной строкой,
-           отличить, какая из них сейчас сработала, тут нельзя — поэтому пропускаем, только если
-           пользователь выключил оба режима (сами задачи при этом будут сняты при следующей
-           синхронизации, см. workplace_apply_schedule). */
-        enabled = workplace_monitor_enabled() && (workplace_mode_enabled(WP_MODE_STARTUP) || workplace_mode_enabled(WP_MODE_DAILY));
-        RevertToSelf();
-    }
-    CloseHandle(tok);
-    return enabled;
-}
-
-/* Точка входа задачи планировщика: --wpreport (от SYSTEM). Сама собирает и отправляет отчёт. */
+/* --wpreport: точка входа задач планировщика старых версий (NSKPC_Workplace_Logon / NSKPC_Workplace_Daily).
+ * Анализ: задачи запускали сбор от SYSTEM, а настройки брали у вошедшего пользователя — ровно та зависимость, которую убрала служба.
+ * Параллельно со службой они бы отправили тот же отчёт дважды. Поэтому теперь отчёт задача не отправляет: отчёты шлёт только служба
+ * (или трей при её отсутствии), а сама задача при запуске удаляет себя и вторую старую задачу. */
 int workplace_task_main(void) {
-    HANDLE m = CreateMutexW(NULL, FALSE, L"Global\\NSKPC_WP_TASK"); char *json = NULL; size_t len = 0; int ok;
-    if (m && GetLastError() == ERROR_ALREADY_EXISTS) return 0;       /* уже выполняется */
-    Sleep(45000);                                                    /* после входа в систему сеть поднимается не сразу */
-    if (!workplace_identified()) { dlog("workplace task report: машина не учтена (нет computer_info.json)"); return 0; }
-    if (!wp_monitor_enabled_for_system_task()) { dlog("workplace task report: отключено в настройках пользователя"); return 0; }
-    if (!wp_collect_json(&json, &len) || !json) return 1;
-    wp_tag(&json, &len, wp_is_admin() ? "admin" : "user", "сбор выполнен задачей планировщика (SYSTEM)");
-    ok = len <= 900000 && wp_send(json, len);
-    dlog("workplace task report: %s", ok ? "sent" : "failed");
-    free(json);
-    return ok ? 0 : 1;
-}
-
-static DWORD WINAPI wp_thread_impl(LPVOID p){int force=(int)(INT_PTR)p;char*json=NULL;size_t len=0;if(!force){long long last=wp_read_last();if(last&&wp_epoch()-last<WP_INTERVAL_SEC)return 0;}if(!wp_collect_best(&json,&len)){dlog("workplace report: collect failed");return 0;}if(len>900000){dlog("workplace report: JSON too large (%lu)",(unsigned long)len);free(json);return 0;}if(wp_send(json,len)){wp_write_last(wp_epoch());dlog("workplace report: sent (%lu bytes)",(unsigned long)len);}else dlog("workplace report: send failed");free(json);return 0;}
-static volatile LONG wp_busy;
-static DWORD WINAPI wp_thread(LPVOID p){
-    if(InterlockedExchange(&wp_busy,1))return 0;   /* уже идёт сбор/отправка */
-    wp_thread_impl(p);
-    InterlockedExchange(&wp_busy,0);
+    wlog("workplace task: запуск из планировщика (устаревший механизм), служба: %d", workplace_service_state());
+    if (wp_is_admin()) wp_remove_legacy_tasks(1);
     return 0;
-}
-int workplace_maybe_send(int force){
-    if(!g_wp_service&&workplace_tasks_installed()){dlog("workplace: служба установлена — отчёт отправляет служба, а не трей");return 0;}   /* служба установлена — отчёты (с SMART) отправляет только она */
-    if(!workplace_identified()){dlog("workplace: машина не учтена (нет заполненного computer_info.json) — отчёт не отправляется");return 0;}   /* машина не учтена: нет (заполненного) computer_info.json */
-    if(!workplace_monitor_enabled()){dlog("workplace: мониторинг выключен пользователем в настройках — отчёт не отправляется");return 0;}   /* мониторинг выключен пользователем в настройках */
-    HANDLE h=CreateThread(NULL,512*1024,wp_thread,(LPVOID)(INT_PTR)force,0,NULL);if(!h)return 1;CloseHandle(h);return 0;
 }

@@ -4,6 +4,7 @@
  *   settings.dat — %APPDATA%\NSKPC\Support\, данные клиента (имя, телефон, организация).
  */
 #include "app.h"
+#include "machine.h"
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -50,6 +51,9 @@ void cfg_load(void) {
     if (file_read(p, &buf, &len, 64 * 1024)) { parse_kv(buf, g_admin, &g_nadmin); free(buf); }
     data_dir(p, MAX_PATH); wcscat(p, L"settings.dat");
     if (file_read(p, &buf, &len, 64 * 1024)) { parse_kv(buf, g_user, &g_nuser); free(buf); }
+    /* Настройки мониторинга живут в машинном хранилище (%ProgramData%\NSKPC\Settings\config.dat). Если там ключа ещё нет,
+     * переносим значение из settings.dat этого пользователя (миграция с 2.0.17); уже заданные ключи не трогаем. */
+    if (mcfg_active()) for (int i = 0; i < g_nuser; i++) if (mcfg_is_key(g_user[i].k)) mcfg_import_missing(g_user[i].k, g_user[i].v);
     g_log_on = (strcmp(cfg_get("debug_log", "0"), "1") == 0) ? 1 : 0;
 }
 
@@ -58,10 +62,20 @@ static const char *lookup(KV *arr, int n, const char *key, const char *def) {
     return def;
 }
 const char *cfg_admin(const char *key, const char *def) { return lookup(g_admin, g_nadmin, key, def); }
-const char *cfg_get(const char *key, const char *def)   { return lookup(g_user, g_nuser, key, def); }
+/* Ключи мониторинга (wp_monitor, wp_mode_*, autoupdate) — единый источник: машинный config.dat. Пока хранилища нет (служба не ставилась)
+ * или ключ там ещё не задан, действует значение из settings.dat пользователя, как в 2.0.17. */
+const char *cfg_get(const char *key, const char *def) {
+    if (mcfg_is_key(key)) {
+        const char *m = mcfg_get(key, NULL), *u;
+        if (m) return m;
+        u = lookup(g_user, g_nuser, key, NULL);
+        return u ? u : def;
+    }
+    return lookup(g_user, g_nuser, key, def);
+}
 
 int log_forced(void) { return strcmp(cfg_admin("debug", "0"), "1") == 0; }
-int log_enabled(void) { return g_log_on != 0 || log_forced(); }
+int log_enabled(void) { return g_log_on != 0 || log_forced() || log_machine_mode(); }
 void log_set_enabled(int on) {
     if (on) { g_log_on = 1; cfg_set("debug_log", "1"); dlog("журнал включён пользователем, версия %s", APP_VERSION); }
     else    { dlog("журнал выключен пользователем"); g_log_on = 0; cfg_set("debug_log", "0"); }
@@ -78,6 +92,7 @@ const char *cfg_server(void) {
 
 void cfg_set(const char *key, const char *value) {
     int i;
+    if (mcfg_is_key(key) && mcfg_set(key, value)) return;      /* записано в машинное хранилище; иначе — в settings.dat пользователя ниже */
     for (i = 0; i < g_nuser; i++) if (_stricmp(g_user[i].k, key) == 0) break;
     if (i == g_nuser) {
         if (g_nuser >= MAXKV) return;
