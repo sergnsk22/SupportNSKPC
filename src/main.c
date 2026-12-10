@@ -135,6 +135,7 @@ static int run_entry_is_me(void) {
 /* Приводит автозапуск к одному правильному виду "<этот exe>" --tray: для всех пользователей, если есть права, иначе для пользователя.
  * Дубли (HKCU, 32-битная ветка) убираются. Записи на другие рабочие копии не трогаются. Вызывается при каждом старте. */
 static void autostart_normalize(void) {
+    if (upd_in_user_copy()) return;                  /* автозапуск всегда указывает на исходную программу, не на копию из профиля */
     wchar_t exe[MAX_PATH + 16], want[MAX_PATH + 32], val[3][MAX_PATH * 2], path[MAX_PATH + 16];
     int has[3] = { 0, 0, 0 }, rep[3] = { 0, 0, 0 }, canon[3] = { 0, 0, 0 }, tray;
     runloc_init(); exe_path(exe, MAX_PATH);
@@ -178,11 +179,20 @@ static int autostart_alive(void) {
  * на сетевом ресурсе (UNC): без сети значок бы не появился. Вызывается при каждом запуске окна/трея и из службы. */
 int app_autostart_ensure(void) {
     wchar_t exe[MAX_PATH + 16];
+    if (upd_in_user_copy()) return 1;
     if (autostart_alive()) return 1;
     exe_path(exe, MAX_PATH);
     if (exe[0] == L'\\' && exe[1] == L'\\') return 0;
     autostart_set(1);
     return autostart_alive() ? 2 : 0;
+}
+int app_autostart_machine_path(int i, wchar_t *out, size_t n) {
+    wchar_t v[MAX_PATH * 2]; int tray;
+    runloc_init(); out[0] = 0;
+    if (i + 1 >= g_nloc) return -1;                              /* g_loc[0] — HKCU: её меняет пользователь, службе ей доверять нельзя */
+    if (!loc_read(i + 1, v, MAX_PATH * 2)) return 0;
+    run_parse(v, out, n, &tray);
+    return out[0] != 0;
 }
 /* возраст самого «старого» explorer.exe текущей сессии, с — признак только что выполненного входа в Windows */
 static double shell_age_sec(void) {
@@ -384,7 +394,14 @@ static LRESULT CALLBACK TrayProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == TM_FIRST) { KillTimer(w, TM_FIRST); if (workplace_autoupdate_enabled()) app_post_update_check(); }
         else if (wp == TM_PERIODIC) { if (workplace_autoupdate_enabled()) app_post_update_check(); }
-        else if (wp == TM_APPLY) { try_apply(0); }
+        else if (wp == TM_APPLY) {
+            if (!ui_hwnd()) {                              /* служба или другая копия уже заменила наш файл — перезапускаемся из него */
+                tray_remove();
+                if (upd_restart_if_replaced()) ExitProcess(0);
+                tray_add();
+            }
+            try_apply(0);
+        }
         else if (wp == TM_LEGACY) { KillTimer(w, TM_LEGACY); upd_cleanup_legacy(); }
         else if (wp == TM_WORK_FIRST) {
             KillTimer(w, TM_WORK_FIRST);
@@ -433,6 +450,17 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     if (has_arg(cl, L"--autostart")) {
         autostart_set(has_arg(cl, L"--autostart on") || has_arg(cl, L"--autostart=on"));
         return 0;
+    }
+
+    /* без прав на папку программы обновление лежит в профиле пользователя: передаём ему управление */
+    if (!has_arg(cl, L"--update-failed") && !upd_in_user_copy()) {
+        const wchar_t *args = cl;
+        if (*args == L'"') { args = wcschr(args + 1, L'"'); args = args ? args + 1 : L""; } else while (*args && *args != L' ') args++;
+        while (*args == L' ') args++;
+        int hidden = 0;
+        if (cmdline_has_no_args(cl) && run_entry_is_me()) { double age = shell_age_sec(); hidden = age >= 0 && age < 90; }
+        app_autostart_ensure();
+        if (upd_user_handoff(args, hidden)) return 0;
     }
 
     /* единственный экземпляр (после автообновления ждём, пока старая копия закроется) */

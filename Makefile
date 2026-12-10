@@ -7,7 +7,7 @@
 CC       = i686-w64-mingw32-gcc-win32
 WINDRES  = i686-w64-mingw32-windres
 STRIP    = i686-w64-mingw32-strip
-VERSION ?= 2.0.19
+VERSION ?= 2.0.20
 APP_KEY ?=
 APP_SERVER ?= https://154pk.ru
 OUT     ?= build/SupportNSKPC.exe
@@ -33,7 +33,7 @@ CFLAGS  = -MMD -MP -Os -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wno-unuse
           -ffunction-sections -fdata-sections -fno-ident -fno-asynchronous-unwind-tables $(ARCH) $(DEFS) $(INC)
 LDFLAGS = -mwindows -static -static-libgcc -s -Wl,--gc-sections \
           -Wl,--no-insert-timestamp -Wl,--major-os-version=5 -Wl,--minor-os-version=1 -Wl,--major-subsystem-version=5 -Wl,--minor-subsystem-version=1
-LIBS    = -lws2_32 -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32 -loleaut32 -lkernel32 -lwtsapi32
+LIBS    = -lws2_32 -luser32 -lgdi32 -lshell32 -ladvapi32 -lole32 -loleaut32 -lkernel32 -lwtsapi32 -lversion
 
 APP_SRC = $(wildcard src/*.c)
 TLS_SRC = $(shell ls third_party/mbedtls-src/*.c | grep -v -E '/(psa_|mps_|x509_crl|x509_csr|x509write|pkwrite)')
