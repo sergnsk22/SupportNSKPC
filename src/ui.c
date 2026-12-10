@@ -147,7 +147,7 @@ static void line_round(Gx *x, float x1, float y1, float x2, float y2, UINT32 c, 
 }
 
 /* ------------------------------------------------------------ состояние окна */
-enum { ID_COMPANY = 101, ID_NAME, ID_PHONE, ID_ISSUE, ID_SEND = 201, ID_RUSTDESK, ID_ANYDESK, ID_NET, ID_WA, ID_TG, ID_SHOT, ID_PV_SEND, ID_PV_RETAKE, ID_PV_CANCEL, ID_CAPTCHA, ID_ELEV };
+enum { ID_COMPANY = 101, ID_NAME, ID_PHONE, ID_ISSUE, ID_SEND = 201, ID_RUSTDESK, ID_ANYDESK, ID_NET, ID_WA, ID_TG, ID_SHOT, ID_PV_SEND, ID_PV_RETAKE, ID_PV_CANCEL, ID_CAPTCHA, ID_ELEV, ID_SENDNOW };
 enum { ST_NONE = 0, ST_INFO, ST_OK, ST_ERR, ST_WARN };
 #define WND_CLASS L"NSKPCSupportMain"
 #define BTN_CLASS L"NSKPCBtn"
@@ -197,9 +197,15 @@ static struct {
     RECT set_master, set_mode[3], set_log, set_log_open, set_autoupdate;  /* форма «Настройки»: галочки */
     RECT attach_chk, captcha_row;                     /* форма заявки: «приложить характеристики ПК» + капча для неучтённых машин */
     RECT set_elev_label, set_elev;                     /* форма «Настройки»: статус прав администратора + кнопка «Настроить» */
+    RECT set_send, set_send_label;                     /* форма «Настройки»: кнопка «Отправить отчёт сейчас» и строка состояния под ней */
+    int  set_end;                                      /* нижняя граница содержимого «Настроек» */
 } L;
-static HWND h_elev;
+static HWND h_elev, h_sendnow;
 static int g_elev_busy;
+/* ручная отправка отчёта: g_rep_busy — идёт операция (повторное нажатие игнорируется); g_rep_kind: 0 — подсказка, 1 — успех, 2 — ошибка, 3 — предупреждение */
+static volatile LONG g_rep_busy;
+static int g_rep_kind;
+static wchar_t g_rep_msg[420];
 static wchar_t g_elev_msg[160];
 static int g_tasks_installed = -1;        /* -1 = ещё не проверяли, 0 = нет задач, 1 = задачи стоят */
 static HWND g_fields[4];         /* company(optional), name, phone, issue */
@@ -371,22 +377,27 @@ static void compute_layout(int availH) {
     int ty = L.headerH + S(3) + S(10);
     for (int i = 0; i < 3; i++) { L.tabs[i].left = M + i * (CW / 3); L.tabs[i].right = M + (i + 1) * (CW / 3); L.tabs[i].top = ty; L.tabs[i].bottom = ty + S(34); }
     int y = ty + S(34) + S(12);
-    {   /* форма «Настройки»: общая галочка + 3 режима с отступом + отдельно неактивная галочка снизу */
-        int sy = y, rowH = S(40), indent = S(26);
+    {   /* форма «Настройки»: общая галочка + 3 режима с отступом, кнопка «Отправить отчёт сейчас» со строкой состояния, затем остальное */
+        int sy = y, rowH = S(40), modeH = S(32), indent = S(26);
         L.set_master.left = M; L.set_master.right = M + CW; L.set_master.top = sy; L.set_master.bottom = sy + rowH;
-        sy += rowH + S(4);
+        sy += rowH + S(2);
         for (int i = 0; i < 3; i++) {
-            L.set_mode[i].left = M + indent; L.set_mode[i].right = M + CW; L.set_mode[i].top = sy; L.set_mode[i].bottom = sy + rowH;
-            sy += rowH + S(2);
+            L.set_mode[i].left = M + indent; L.set_mode[i].right = M + CW; L.set_mode[i].top = sy; L.set_mode[i].bottom = sy + modeH;
+            sy += modeH + S(2);
         }
-        sy += S(16);
+        sy += S(8);
+        L.set_send.left = M; L.set_send.right = M + CW; L.set_send.top = sy; L.set_send.bottom = sy + S(36);
+        sy += S(36) + S(4);
+        L.set_send_label.left = M; L.set_send_label.right = M + CW; L.set_send_label.top = sy; L.set_send_label.bottom = sy + S(60);
+        sy += S(60) + S(4);
         L.set_autoupdate.left = M; L.set_autoupdate.right = M + CW; L.set_autoupdate.top = sy; L.set_autoupdate.bottom = sy + rowH;
-        sy += rowH + S(10);
+        sy += rowH + S(4);
         L.set_log.left = M; L.set_log.right = M + CW; L.set_log.top = sy; L.set_log.bottom = sy + rowH;
-        sy += rowH + S(20);
-        L.set_elev_label.left = M; L.set_elev_label.right = M + CW; L.set_elev_label.top = sy; L.set_elev_label.bottom = sy + S(34);
-        sy += S(34) + S(8);
-        L.set_elev.left = M; L.set_elev.right = M + CW; L.set_elev.top = sy; L.set_elev.bottom = sy + S(40);
+        sy += rowH + S(8);
+        L.set_elev_label.left = M; L.set_elev_label.right = M + CW; L.set_elev_label.top = sy; L.set_elev_label.bottom = sy + S(30);
+        sy += S(30) + S(6);
+        L.set_elev.left = M; L.set_elev.right = M + CW; L.set_elev.top = sy; L.set_elev.bottom = sy + S(38);
+        L.set_end = L.set_elev.bottom;
     }
     L.phones.left = M; L.phones.right = M + CW; L.phones.top = y; L.phones.bottom = y + S(52);
     y = L.phones.bottom + S(12);
@@ -422,6 +433,7 @@ static void compute_layout(int availH) {
         }
         L.sendbtn.left = M; L.sendbtn.right = M + CW; L.sendbtn.top = yy; L.sendbtn.bottom = yy + S(44);
         yy = L.sendbtn.bottom + S(14);
+        if (g_view == 4 && yy < L.set_end + S(12)) yy = L.set_end + S(12);     /* «Настройки» выше формы заявки: окно на этой вкладке чуть вытягивается вниз */
         L.divider.left = M; L.divider.right = M + CW; L.divider.top = yy; L.divider.bottom = yy + 1;
         L.list.left = M; L.list.right = M + CW; L.list.top = L.phones.top; L.list.bottom = yy - S(10);
         { int bw[3] = { S(128), S(96), S(80) }, x0 = M, by = L.list.bottom - S(40);
@@ -675,6 +687,11 @@ static void draw_settings(Gx *x, HDC dc) {
     draw_check_row(x, dc, &L.set_mode[0], L"При включении компьютера", NULL, on && workplace_mode_enabled(WP_MODE_STARTUP), on);
     draw_check_row(x, dc, &L.set_mode[1], L"Ежедневно в 12:00", NULL, on && workplace_mode_enabled(WP_MODE_DAILY), on);
     draw_check_row(x, dc, &L.set_mode[2], L"Каждые 30 минут", NULL, on && workplace_mode_enabled(WP_MODE_30MIN), on);
+    {   /* строка состояния под кнопкой «Отправить отчёт сейчас» */
+        COLORREF c = g_rep_kind == 1 ? RGB(0x13, 0x65, 0x35) : g_rep_kind == 2 ? RGB(0x9C, 0x1F, 0x17) : g_rep_kind == 3 ? RGB(0x7A, 0x4F, 0x00) : C_MUTED;
+        const wchar_t *m = g_rep_msg[0] ? g_rep_msg : L"Отправляет отчёт о компьютере в техподдержку прямо сейчас — даже если мониторинг выключен.";
+        txt(dc, f_foot, c, m, L.set_send_label.left, L.set_send_label.top, L.set_send_label.right - L.set_send_label.left, L.set_send_label.bottom - L.set_send_label.top, DT_LEFT | DT_WORDBREAK);
+    }
     draw_check_row(x, dc, &L.set_autoupdate, L"Автообновление", workplace_identified() ? NULL : L"Недоступно: нет computer_info.json", workplace_autoupdate_enabled(), workplace_identified());
     draw_check_row(x, dc, &L.set_log, L"Вести журнал работы",
                    log_forced() ? L"Включено администратором (support.ini)" : L"Для разбора проблем с техподдержкой",
@@ -886,6 +903,7 @@ static void relayout(HWND w) {
     mv(h_issue, L.card[3].left + L.editPadX, L.card[3].top + S(8), L.card[3].right - L.editPadX, L.card[3].bottom - S(8));
     mv(h_send, L.sendbtn.left, L.sendbtn.top, L.sendbtn.right, L.sendbtn.bottom);
     mv(h_elev, L.set_elev.left, L.set_elev.top, L.set_elev.right, L.set_elev.bottom);
+    mv(h_sendnow, L.set_send.left, L.set_send.top, L.set_send.right, L.set_send.bottom);
     if (h_shot) mv(h_shot, L.shotbtn.left, L.shotbtn.top, L.shotbtn.right, L.shotbtn.bottom);
     if (h_pv_send) { mv(h_pv_send, L.pv_btn[0].left, L.pv_btn[0].top, L.pv_btn[0].right, L.pv_btn[0].bottom); mv(h_pv_retake, L.pv_btn[1].left, L.pv_btn[1].top, L.pv_btn[1].right, L.pv_btn[1].bottom); mv(h_pv_cancel, L.pv_btn[2].left, L.pv_btn[2].top, L.pv_btn[2].right, L.pv_btn[2].bottom); }
     mv(h_rust, L.tools[0].left, L.tools[0].top, L.tools[0].right, L.tools[0].bottom);
@@ -977,6 +995,106 @@ static void do_elev(HWND w) {
     j->w = w; j->teardown = teardown;
     HANDLE th = CreateThread(NULL, 128 * 1024, elev_thread, j, 0, NULL);
     if (th) CloseHandle(th); else { free(j); g_elev_busy = 0; show_settings_controls(g_view == 4); }
+}
+
+/* ------------------------------------------------------------ «Отправить отчёт сейчас» */
+typedef struct { HWND w; int stage; int fb; } RepJob;
+static void rep_set_phase(HWND w, int ph) {
+    static const wchar_t *btn[7] = { L"Отправить отчёт сейчас", L"Проверка службы…", L"Служба запущена", L"Запрос прав…", L"Установка службы…", L"Сбор информации…", L"Отправка…" };
+    static const wchar_t *lbl[7] = { L"", L"Проверяем службу NSKPCWorkplaceAgent…", L"Служба запущена, передаём ей команду отправки…",
+        L"Ждём подтверждения в окне Windows (UAC)…", L"Устанавливаем и запускаем службу…", L"Собираем сведения о компьютере…", L"Отправляем отчёт на сервер…" };
+    if (ph < 0 || ph > 6) return;
+    g_rep_kind = 0; wcsncpy(g_rep_msg, lbl[ph], 419); g_rep_msg[419] = 0;
+    if (h_sendnow) { btn_text(h_sendnow, btn[ph]); EnableWindow(h_sendnow, ph == 0); }
+    InvalidateRect(w, &L.set_send_label, FALSE);
+}
+static void rep_progress_cb(void *ud, int phase) { HWND w = (HWND)ud; if (IsWindow(w)) PostMessageW(w, WM_APP_REPORT, 0, (LPARAM)phase); }
+static DWORD WINAPI rep_thread(LPVOID p) {
+    RepJob *j = (RepJob *)p;
+    WpManualResult *r = (WpManualResult *)calloc(1, sizeof *r);
+    if (r) workplace_manual_report(j->stage, j->fb, rep_progress_cb, j->w, r);
+    if (!r || !IsWindow(j->w) || !PostMessageW(j->w, WM_APP_REPORT, 1, (LPARAM)r)) { free(r); InterlockedExchange(&g_rep_busy, 0); }   /* окно закрыли — сбрасываем флаг сами */
+    free(j);
+    return 0;
+}
+static int rep_spawn(HWND w, int stage, int fb) {
+    RepJob *j = (RepJob *)malloc(sizeof *j); HANDLE th;
+    if (!j) return 0;
+    j->w = w; j->stage = stage; j->fb = fb;
+    th = CreateThread(NULL, 256 * 1024, rep_thread, j, 0, NULL);
+    if (!th) { free(j); return 0; }
+    CloseHandle(th);
+    return 1;
+}
+static void rep_finish_ui(HWND w) {
+    InterlockedExchange(&g_rep_busy, 0);
+    if (h_sendnow) { btn_text(h_sendnow, L"Отправить отчёт сейчас"); EnableWindow(h_sendnow, TRUE); }
+    refresh_tasks_status();
+    show_settings_controls(g_view == 4);
+    InvalidateRect(w, &L.set_send_label, FALSE); InvalidateRect(w, &L.set_elev_label, FALSE);
+}
+static void do_send_report(HWND w) {
+    if (InterlockedExchange(&g_rep_busy, 1)) return;          /* предыдущая отправка ещё идёт — повторное нажатие игнорируется */
+    rep_set_phase(w, WPM_PH_CHECK);
+    if (!rep_spawn(w, WPM_STAGE_AUTO, 0)) {
+        g_rep_kind = 2; wcscpy(g_rep_msg, L"Не удалось запустить отправку. Повторите позже.");
+        rep_finish_ui(w);
+    }
+}
+static const wchar_t *rep_reason_text(const char *r) {
+    if (!strcmp(r, "no_info")) return L"Этот компьютер не зарегистрирован в NSKPC (нет файла computer_info.json), отправка отчёта недоступна.";
+    if (!strcmp(r, "no_network")) return L"Нет связи с сервером. Проверьте подключение к интернету.";
+    if (!strcmp(r, "tls")) return L"Не удалось установить защищённое соединение с сервером. Проверьте дату и время на компьютере.";
+    if (!strcmp(r, "http_5xx") || !strcmp(r, "http_408") || !strcmp(r, "http_429")) return L"Сервер временно недоступен или перегружен.";
+    if (!strncmp(r, "http_4", 6) || !strcmp(r, "rejected")) return L"Сервер не принял отчёт (отказ в доступе или неверный запрос). Сообщите администратору.";
+    if (!strcmp(r, "collect") || !strcmp(r, "wmi_unavailable")) return L"Не удалось собрать сведения о компьютере (служба Windows WMI не отвечает).";
+    if (!strcmp(r, "busy")) return L"Отчёт уже собирается или отправляется. Подождите немного.";
+    if (!strcmp(r, "cooldown")) return L"Отчёт только что отправлялся. Повторите через несколько секунд.";
+    if (!strcmp(r, "too_large")) return L"Отчёт получился слишком большим и не был отправлен.";
+    if (!strcmp(r, "timeout") || !strcmp(r, "service_lost") || !strcmp(r, "service_restarted")) return L"Служба не завершила отправку (остановлена или перезапущена).";
+    return L"Причина записана в журнал.";
+}
+static void rep_apply_result(const WpManualResult *r) {
+    if (r->outcome == WPM_OUT_OK_SYSTEM) {
+        g_rep_kind = 1; wcscpy(g_rep_msg, L"Отчёт собран и отправлен службой NSKPCWorkplaceAgent (SYSTEM) — в полном объёме, включая SMART. Сервер подтвердил приём.");
+    } else if (r->outcome == WPM_OUT_OK_USER && r->via == 2) {
+        g_rep_kind = 1; wcscpy(g_rep_msg, L"Отчёт отправлен с правами администратора (служба не использовалась). Сервер подтвердил приём.");
+    } else if (r->outcome == WPM_OUT_OK_USER) {
+        g_rep_kind = 3;
+        _snwprintf(g_rep_msg, 419, L"Отчёт отправлен в ограниченном режиме. Для получения полной системной информации установите службу NSKPCWorkplaceAgent.%ls Без прав администратора могут отсутствовать SMART/NVMe и часть сведений об оборудовании.",
+                 r->fallback == WPM_FB_UAC_DENIED ? L" (Запрос UAC отклонён.)" : r->fallback == WPM_FB_INSTALL_FAILED ? L" (Служба не установилась.)" : L"");
+        g_rep_msg[419] = 0;
+    } else {
+        g_rep_kind = 2;
+        _snwprintf(g_rep_msg, 419, L"Отчёт не отправлен. %ls%ls", rep_reason_text(r->reason), r->retry ? L" Служба повторит попытку автоматически." : L"");
+        g_rep_msg[419] = 0;
+    }
+}
+/* Вызывается из WM_APP_REPORT: итог этапа. Если нужно согласие пользователя — спрашиваем один раз и запускаем следующий этап. */
+static void rep_stage_done(HWND w, WpManualResult *r) {
+    const wchar_t *q = NULL;
+    if (r->outcome == WPM_OUT_NEED_INSTALL)
+        q = L"Для полноценного системного отчёта рекомендуется установить службу NSKPCWorkplaceAgent. Она позволит собирать расширенную информацию о компьютере с системными правами, даже если пользователь не вошёл в Windows.\n\n"
+            L"Установить службу сейчас? Будет показан стандартный запрос Windows (UAC). Если отказаться, отчёт будет отправлен в ограниченном режиме.";
+    else if (r->outcome == WPM_OUT_NEED_START)
+        q = L"Служба NSKPCWorkplaceAgent установлена, но остановлена, а запустить её без прав администратора нельзя.\n\n"
+            L"Запустить службу сейчас? Будет показан стандартный запрос Windows (UAC). Если отказаться, отчёт будет отправлен в ограниченном режиме.";
+    else if (r->outcome == WPM_OUT_NEED_UPDATE)
+        q = L"Служба NSKPCWorkplaceAgent не отвечает на команду отправки (возможно, работает старая версия).\n\n"
+            L"Переустановить и перезапустить службу? Будет показан стандартный запрос Windows (UAC). Если отказаться, отчёт будет отправлен в ограниченном режиме.";
+    if (q) {
+        int yes = MessageBoxW(w, q, APP_TITLE, MB_YESNO | MB_ICONQUESTION) == IDYES;
+        free(r);
+        if (yes) rep_set_phase(w, WPM_PH_ELEVATE); else rep_set_phase(w, WPM_PH_COLLECT);
+        if (!rep_spawn(w, yes ? WPM_STAGE_ELEVATE : WPM_STAGE_USER, WPM_FB_DECLINED)) {
+            g_rep_kind = 2; wcscpy(g_rep_msg, L"Не удалось запустить отправку. Повторите позже.");
+            rep_finish_ui(w);
+        }
+        return;
+    }
+    rep_apply_result(r);
+    free(r);
+    rep_finish_ui(w);
 }
 
 /* Открывает папку с журналами (support.log, update.log, netdiag.log); если support.log уже есть — сразу выделяет его. */
@@ -1165,12 +1283,13 @@ static void show_pv_controls(int show) {
 static void show_settings_controls(int show) {
     if (!h_elev) return;
     ShowWindow(h_elev, (show && workplace_identified() && !g_elev_busy) ? SW_SHOWNA : SW_HIDE);
+    if (h_sendnow) ShowWindow(h_sendnow, show ? SW_SHOWNA : SW_HIDE);
 }
 static void set_view(HWND w, int v) {
     if (v == g_view) return;
     if (g_view == 3 && !g_pv_uploading && g_pv_have) { shot_free(&g_pv); g_pv_have = 0; }        /* ушли с предпросмотра — снимок не храним */
     g_view = v; g_focus_card = NULL; g_tk_scroll = 0; g_nd_scroll = 0; g_tk_confirm[0] = 0;
-    if (v == 4) { g_elev_msg[0] = 0; refresh_tasks_status(); }
+    if (v == 4) { g_elev_msg[0] = 0; refresh_tasks_status(); if (!g_rep_busy) { g_rep_msg[0] = 0; g_rep_kind = 0; } }
     show_form_controls(v == 0); show_pv_controls(v == 3); show_settings_controls(v == 4);
     relayout(w);
     if (v == 2) { SetFocus(w); nd_start(w); }
@@ -1228,6 +1347,7 @@ static void create_children(HWND w) {
 
     h_send = make_btn(w, ID_SEND, L"Отправить заявку", BK_PRIMARY, 0xFF4A40B8u, C_BRAND, 0, RGB(255, 255, 255), &L.sendbtn);
     h_elev = make_btn(w, ID_ELEV, L"Установить в качестве службы", BK_OUTLINE, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00393185u, RGB(0x39, 0x31, 0x85), &L.set_elev);
+    h_sendnow = make_btn(w, ID_SENDNOW, L"Отправить отчёт сейчас", BK_PRIMARY, 0xFF4A40B8u, C_BRAND, 0, RGB(255, 255, 255), &L.set_send);
     h_shot = make_btn(w, ID_SHOT, L"+ Скриншот", BK_OUTLINE, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00393185u, RGB(0x39, 0x31, 0x85), &L.shotbtn);
     h_pv_send = make_btn(w, ID_PV_SEND, L"Отправить", BK_PRIMARY, 0xFF4A40B8u, C_BRAND, 0, RGB(255, 255, 255), &L.pv_btn[0]);
     h_pv_retake = make_btn(w, ID_PV_RETAKE, L"Переснять", BK_OUTLINE, 0xFFFFFFFFu, 0xFFFFFFFFu, 0x00393185u, RGB(0x39, 0x31, 0x85), &L.pv_btn[1]);
@@ -1532,6 +1652,7 @@ static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         switch (id) {
         case ID_SEND: do_send(); break;
         case ID_ELEV: do_elev(w); break;
+        case ID_SENDNOW: do_send_report(w); break;
         case ID_RUSTDESK: on_tool(0); break;
         case ID_ANYDESK: on_tool(1); break;
         case ID_NET: if (g_view != 2) set_view(w, 2); else nd_start(w); break;
@@ -1546,6 +1667,11 @@ static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == 2) { tk_fetch(w); return 0; }
         if (wp == 1) { g_dots = (g_dots + 1) % 4; wchar_t t[32] = L"Отправка"; for (int i = 0; i < g_dots; i++) wcscat(t, L"."); btn_text(h_send, t); }
+        return 0;
+    case WM_APP_REPORT:
+        if (wp == 0) { if (g_rep_busy) rep_set_phase(w, (int)lp); return 0; }
+        if (!lp) { rep_finish_ui(w); return 0; }
+        rep_stage_done(w, (WpManualResult *)lp);
         return 0;
     case WM_APP_ELEV: {
         g_elev_busy = 0;

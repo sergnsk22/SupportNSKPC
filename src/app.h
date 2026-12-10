@@ -28,7 +28,7 @@
 
 /* ------------------------------------------------------------------ настройки сборки */
 #ifndef APP_VERSION
-#define APP_VERSION "2.0.17"            /* только цифры и точки: сравнивается числом по частям */
+#define APP_VERSION "2.0.18"            /* только цифры и точки: сравнивается числом по частям */
 #endif
 #ifndef APP_SERVER
 #define APP_SERVER "https://154pk.ru"  /* база для API заявок и файлов обновлений (можно переопределить в support.ini) */
@@ -73,6 +73,9 @@ void make_req_id(char out[40]);
 void dlog(const char *fmt, ...);
 void ulog(const char *fmt, ...);
 void nlog(const char *fmt, ...);                           /* журнал диагностики сети и действий с прокси: netdiag.log */                           /* журнал обновлений (всегда включён): %APPDATA%\NSKPC\Support\update.log */                           /* лог в файл, только если есть debug=1 в support.ini */
+void wlog(const char *fmt, ...);                           /* журнал отчётов о рабочем месте (workplace.log): пишется всегда; служба — в %ProgramData%\NSKPC\Logs */
+void log_set_machine_mode(int on);                         /* служба: все журналы — в %ProgramData%\NSKPC\Logs и всегда включены */
+int  log_machine_mode(void);
 
 /* ------------------------------------------------------------------ settings.c: support.ini (рядом с exe, правит админ) и settings.dat (данные клиента) */
 /* Локальный список поданных заявок (%APPDATA%\\NSKPC\\Support\\tickets.local): пока он пуст, сервер о заявках не опрашивается */
@@ -186,6 +189,7 @@ void ui_set_update_state(const wchar_t *text);  /* строка статуса �
 #define WM_APP_ATTACHED (WM_APP + 16)           /* результат загрузки скриншота в заявку: lParam = AttachResult* */
 #define WM_APP_CANCELLED (WM_APP + 17)          /* результат отмены заявки -> окно: lParam = CancelResult* */
 #define WM_APP_UPD    (WM_APP + 12)             /* результат проверки/загрузки обновления -> скрытое окно */
+#define WM_APP_REPORT (WM_APP + 19)            /* ручная отправка отчёта: wParam = 0 (шаг, lParam = фаза) / 1 (итог, lParam = WpManualResult*, освободить) */
 #define WM_APP_ELEV   (WM_APP + 18)             /* результат запроса UAC на установку задач: wParam = 1 (согласился) / 0 (отказ/ошибка) */
 void app_trim_memory(void);
 void app_window_closed(void);

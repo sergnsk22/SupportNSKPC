@@ -1,4 +1,5 @@
 #include "app.h"
+#include "machine.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -326,65 +327,85 @@ void make_req_id(char out[40]) {
     hex_encode(r, sizeof r, out);
 }
 
-void dlog(const char *fmt, ...) {
-    if (!log_enabled()) return;
-    wchar_t path[MAX_PATH + 16];
-    data_dir(path, MAX_PATH);
-    wcscat(path, L"support.log");
-    char line[700];
-    SYSTEMTIME st; GetLocalTime(&st);
-    int n = _snprintf(line, 80, "%04d-%02d-%02d %02d:%02d:%02d ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    va_list ap; va_start(ap, fmt);
-    int m = _vsnprintf(line + n, sizeof line - (size_t)n - 3, fmt, ap);
-    va_end(ap);
-    if (m < 0) m = (int)sizeof line - n - 3;
-    n += m; line[n++] = '\r'; line[n++] = '\n';
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
-    if (GetFileSize(h, NULL) > 256 * 1024) SetEndOfFile(h);   /* простая защита от разрастания */
-    SetFilePointer(h, 0, NULL, FILE_END);
-    DWORD w; WriteFile(h, line, (DWORD)n, &w, NULL);
-    CloseHandle(h);
-}
+/* ---------------------------------------------------------------- журналы
+ * Обычный режим: файлы в %APPDATA%\NSKPC\Support. В службе (log_set_machine_mode(1)) все журналы идут в
+ * %ProgramData%\NSKPC\Logs — они доступны для диагностики, даже если никто не вошёл в Windows.
+ * Файл, дошедший до предела, переименовывается в *.1 (один предыдущий журнал сохраняется). */
+static volatile LONG g_log_machine;
+static CRITICAL_SECTION g_log_cs; static volatile LONG g_log_cs_state;
+void log_set_machine_mode(int on) { g_log_machine = on ? 1 : 0; }
+int  log_machine_mode(void) { return g_log_machine != 0; }
 
+static void log_dir_for(wchar_t *out, size_t n) {
+    if (g_log_machine && machine_log_dir(out, n)) return;
+    data_dir(out, n);
+}
+static void log_write(const wchar_t *path, const char *line, int n, DWORD maxsz) {
+    HANDLE h;
+    if (g_log_cs_state != 2) {
+        if (InterlockedCompareExchange(&g_log_cs_state, 1, 0) == 0) { InitializeCriticalSection(&g_log_cs); g_log_cs_state = 2; }
+        else while (g_log_cs_state != 2) Sleep(1);
+    }
+    EnterCriticalSection(&g_log_cs);
+    h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        if (GetFileSize(h, NULL) > maxsz) {                 /* ротация: текущий журнал -> .1, начинаем новый */
+            wchar_t old[MAX_PATH + 16];
+            CloseHandle(h);
+            _snwprintf(old, MAX_PATH + 15, L"%ls.1", path); old[MAX_PATH + 15] = 0;
+            MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+            h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        }
+        if (h != INVALID_HANDLE_VALUE) {
+            DWORD w;
+            SetFilePointer(h, 0, NULL, FILE_END);
+            WriteFile(h, line, (DWORD)n, &w, NULL);
+            CloseHandle(h);
+        }
+    }
+    LeaveCriticalSection(&g_log_cs);
+}
+static int log_format(char *line, size_t cap, int with_ver, int with_pid, const char *fmt, va_list ap) {
+    SYSTEMTIME st; int n, m; GetLocalTime(&st);
+    n = _snprintf(line, 100, "%04d-%02d-%02d %02d:%02d:%02d ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    if (with_pid) n += _snprintf(line + n, 24, "[%lu] ", (unsigned long)GetCurrentProcessId());
+    if (with_ver) n += _snprintf(line + n, 24, "[%s] ", APP_VERSION);
+    m = _vsnprintf(line + n, cap - (size_t)n - 3, fmt, ap);
+    if (m < 0) m = (int)cap - n - 3;
+    n += m; line[n++] = '\r'; line[n++] = '\n';
+    return n;
+}
+void dlog(const char *fmt, ...) {
+    wchar_t path[MAX_PATH + 16]; char line[700]; int n; va_list ap;
+    if (!log_enabled()) return;
+    log_dir_for(path, MAX_PATH); wcscat(path, L"support.log");
+    va_start(ap, fmt); n = log_format(line, sizeof line, 0, 0, fmt, ap); va_end(ap);
+    log_write(path, line, n, 256 * 1024);
+}
 /* Журнал обновлений: пишется всегда (не зависит от debug=1), чтобы по нему можно было разобрать сбой на конкретном ПК. */
 void ulog(const char *fmt, ...) {
-    wchar_t path[MAX_PATH + 16];
-    data_dir(path, MAX_PATH);
-    wcscat(path, L"update.log");
-    char line[700];
-    SYSTEMTIME st; GetLocalTime(&st);
-    int n = _snprintf(line, 80, "%04d-%02d-%02d %02d:%02d:%02d [%s] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, APP_VERSION);
-    va_list ap; va_start(ap, fmt);
-    int m = _vsnprintf(line + n, sizeof line - (size_t)n - 3, fmt, ap);
-    va_end(ap);
-    if (m < 0) m = (int)sizeof line - n - 3;
-    n += m; line[n++] = '\r'; line[n++] = '\n';
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
-    if (GetFileSize(h, NULL) > 64 * 1024) SetEndOfFile(h);
-    SetFilePointer(h, 0, NULL, FILE_END);
-    DWORD w; WriteFile(h, line, (DWORD)n, &w, NULL);
-    CloseHandle(h);
+    wchar_t path[MAX_PATH + 16]; char line[700]; int n; va_list ap;
+    log_dir_for(path, MAX_PATH); wcscat(path, L"update.log");
+    va_start(ap, fmt); n = log_format(line, sizeof line, 1, 0, fmt, ap); va_end(ap);
+    log_write(path, line, n, 64 * 1024);
 }
-
 /* Журнал диагностики сети (в т.ч. отключения прокси) — пишется всегда. */
 void nlog(const char *fmt, ...) {
-    wchar_t path[MAX_PATH + 16];
-    data_dir(path, MAX_PATH);
-    wcscat(path, L"netdiag.log");
-    char line[700];
-    SYSTEMTIME st; GetLocalTime(&st);
-    int n = _snprintf(line, 80, "%04d-%02d-%02d %02d:%02d:%02d ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    va_list ap; va_start(ap, fmt);
-    int m = _vsnprintf(line + n, sizeof line - (size_t)n - 3, fmt, ap);
-    va_end(ap);
-    if (m < 0) m = (int)sizeof line - n - 3;
-    n += m; line[n++] = '\r'; line[n++] = '\n';
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return;
-    if (GetFileSize(h, NULL) > 64 * 1024) SetEndOfFile(h);
-    SetFilePointer(h, 0, NULL, FILE_END);
-    DWORD w; WriteFile(h, line, (DWORD)n, &w, NULL);
-    CloseHandle(h);
+    wchar_t path[MAX_PATH + 16]; char line[700]; int n; va_list ap;
+    log_dir_for(path, MAX_PATH); wcscat(path, L"netdiag.log");
+    va_start(ap, fmt); n = log_format(line, sizeof line, 0, 0, fmt, ap); va_end(ap);
+    log_write(path, line, n, 64 * 1024);
+}
+/* Журнал отчётов о рабочем месте (workplace.log): пишется всегда, с PID. Служба и GUI от администратора пишут в %ProgramData%\NSKPC\Logs,
+ * обычный пользователь (там только чтение) — в свою папку %APPDATA%\NSKPC\Support. Секреты и содержимое отчёта сюда не попадают. */
+void wlog(const char *fmt, ...) {
+    wchar_t path[MAX_PATH + 32], mdir[MAX_PATH]; char line[900]; int n; va_list ap; HANDLE t;
+    va_start(ap, fmt); n = log_format(line, sizeof line, 0, 1, fmt, ap); va_end(ap);
+    if (machine_log_dir(mdir, MAX_PATH)) {
+        _snwprintf(path, MAX_PATH + 31, L"%lsworkplace.log", mdir); path[MAX_PATH + 31] = 0;
+        t = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (t != INVALID_HANDLE_VALUE) { CloseHandle(t); log_write(path, line, n, 512 * 1024); return; }
+    }
+    data_dir(path, MAX_PATH); wcscat(path, L"workplace.log");
+    log_write(path, line, n, 256 * 1024);
 }
