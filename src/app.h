@@ -28,7 +28,7 @@
 
 /* ------------------------------------------------------------------ настройки сборки */
 #ifndef APP_VERSION
-#define APP_VERSION "2.0.18"            /* только цифры и точки: сравнивается числом по частям */
+#define APP_VERSION "2.0.19"            /* только цифры и точки: сравнивается числом по частям */
 #endif
 #ifndef APP_SERVER
 #define APP_SERVER "https://154pk.ru"  /* база для API заявок и файлов обновлений (можно переопределить в support.ini) */
@@ -192,6 +192,7 @@ void ui_set_update_state(const wchar_t *text);  /* строка статуса �
 #define WM_APP_REPORT (WM_APP + 19)            /* ручная отправка отчёта: wParam = 0 (шаг, lParam = фаза) / 1 (итог, lParam = WpManualResult*, освободить) */
 #define WM_APP_ELEV   (WM_APP + 18)             /* результат запроса UAC на установку задач: wParam = 1 (согласился) / 0 (отказ/ошибка) */
 void app_trim_memory(void);
+int  app_autostart_ensure(void);   /* main.c: запись автозапуска значка в трее (Run). 0 = не удалось/пропущено, 1 = рабочая запись уже есть, 2 = создана или исправлена */
 void app_window_closed(void);
 void app_post_update_check(void);
 

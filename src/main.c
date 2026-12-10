@@ -160,6 +160,30 @@ static void autostart_normalize(void) {
         if (has[0] && rep[0] && !canon[0]) ulog("autostart: %s '%ls' -> исправлено (только для этого пользователя, нет прав администратора)", g_loc[0].name, val[0]), loc_write(0, want);
     }
 }
+/* Есть ли хотя бы одна запись автозапуска, указывающая на существующий файл. Запись на удалённый файл (старая папка, переустановка) не рабочая. */
+static int autostart_alive(void) {
+    wchar_t v[MAX_PATH * 2], path[MAX_PATH + 16]; int tray;
+    runloc_init();
+    for (int i = 0; i < g_nloc; i++) {
+        if (!loc_read(i, v, MAX_PATH * 2)) continue;
+        run_parse(v, path, MAX_PATH + 16, &tray);
+        if (path[0] && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return 1;
+    }
+    return 0;
+}
+/* Значок в трее — основной способ подать заявку, поэтому он должен появляться после каждого входа в Windows, а не только пока программа
+ * запущена вручную. Если записи автозапуска нет совсем (программу запускали вручную, развёртывание её не создало) или она указывает на
+ * отсутствующий файл, пишем "<этот exe>" --tray: для всех пользователей (HKLM), если хватает прав (служба SYSTEM, администратор),
+ * иначе для текущего пользователя (HKCU). Рабочую запись, в том числе на другую копию программы, не трогаем. Не пишем, если exe лежит
+ * на сетевом ресурсе (UNC): без сети значок бы не появился. Вызывается при каждом запуске окна/трея и из службы. */
+int app_autostart_ensure(void) {
+    wchar_t exe[MAX_PATH + 16];
+    if (autostart_alive()) return 1;
+    exe_path(exe, MAX_PATH);
+    if (exe[0] == L'\\' && exe[1] == L'\\') return 0;
+    autostart_set(1);
+    return autostart_alive() ? 2 : 0;
+}
 /* возраст самого «старого» explorer.exe текущей сессии, с — признак только что выполненного входа в Windows */
 static double shell_age_sec(void) {
     DWORD sess = 0, es = 0; double best = -1;
@@ -287,7 +311,6 @@ static void tray_menu(void) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, IDM_OPEN, L"Оставить заявку");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING | (autostart_get() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Запускать при входе в Windows");
     AppendMenuW(m, MF_STRING, IDM_UPDATE, L"Проверить обновления");
     wchar_t ver[64]; swprintf(ver, 64, L"Версия %hs", APP_VERSION);
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, ver);
@@ -354,10 +377,6 @@ static LRESULT CALLBACK TrayProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDM_OPEN: ui_show(); break;
-        case IDM_AUTOSTART: {
-            int left = autostart_set(!autostart_get());
-            if (left) tray_balloon(L"Поддержка NSKPC", L"Автозапуск для всех пользователей отключить может только администратор Windows.");
-            break; }
         case IDM_UPDATE: g_manual_check = 1; app_post_update_check(); break;
         case IDM_EXIT: ui_close(); tray_remove(); PostQuitMessage(0); break;
         }
@@ -439,6 +458,9 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cmd, int show) {
     if (legacy) ulog("start: запуск после обновления/установки (старый апдейтер или инструмент развёртывания) — стартую в трее");
     g_start_hidden = has_arg(cl, L"--tray") || legacy;
     autostart_normalize();
+    { int as = app_autostart_ensure();
+      if (as == 2) ulog("autostart: записи автозапуска не было (или она указывала на отсутствующий файл) — создана, значок в трее будет появляться после входа в Windows");
+      else if (as == 0) ulog("autostart: не удалось создать запись автозапуска значка в трее"); }
     if (!g_start_hidden && cmdline_has_no_args(cl) && run_entry_is_me()) {                 /* запись автозапуска без --tray, которую не удалось исправить (нет прав на HKLM) */
         double age = shell_age_sec();
         if (age >= 0 && age < 90) { g_start_hidden = 1; ulog("autostart: запуск сразу после входа в Windows (explorer %.0f с) — стартую в трее", age); }

@@ -7,7 +7,7 @@
 CC       = i686-w64-mingw32-gcc-win32
 WINDRES  = i686-w64-mingw32-windres
 STRIP    = i686-w64-mingw32-strip
-VERSION ?= 2.0.18
+VERSION ?= 2.0.19
 APP_KEY ?=
 APP_SERVER ?= https://154pk.ru
 OUT     ?= build/SupportNSKPC.exe

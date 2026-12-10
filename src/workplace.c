@@ -664,6 +664,17 @@ static volatile LONG g_restart_pending, g_upd_running;
 static int g_prev_ident = -1, g_prev_mon = -1;
 
 static int wp_backoff_sec(int tries) { static const int b[6] = { 60, 120, 300, 600, 900, 1800 }; int i = tries - 1; if (i < 0) i = 0; if (i > 5) i = 5; return b[i]; }
+/* Значок в трее после входа пользователя: если записи автозапуска нет (или она указывает на отсутствующий файл), служба (SYSTEM) создаёт её
+ * для всех пользователей на свою копию в Program Files. Так значок возвращается и на ПК, где остался только процесс службы. */
+static void wp_service_autostart_check(void) {
+    static int last = -1;
+    int r = app_autostart_ensure();
+    if (r != last) {
+        if (r == 2) wlog("autostart: записи автозапуска значка в трее не было или она указывала на отсутствующий файл — создана для всех пользователей");
+        else if (r == 0) wlog("autostart: не удалось создать запись автозапуска значка в трее");
+        last = r;
+    }
+}
 static void svc_progress(void *ud, int phase) { (void)ud; EnterCriticalSection(&g_sc_cs); g_cur.phase = phase; LeaveCriticalSection(&g_sc_cs); }
 
 static void svc_job_done(unsigned id, int kind, const WpRunResult *r) {
@@ -857,7 +868,7 @@ static DWORD WINAPI svc_upd_thread(LPVOID p) {
 #endif
 
 static void WINAPI wp_svc_main(DWORD argc, LPWSTR *argv) {
-    SERVICE_STATUS st; WpIpcOps ops; long long next_upd; int mok;
+    SERVICE_STATUS st; WpIpcOps ops; long long next_upd, next_as; int mok;
     (void)argc; (void)argv;
     memset(&st, 0, sizeof st);
     st.dwServiceType = SERVICE_WIN32_OWN_PROCESS; st.dwControlsAccepted = 0; st.dwCurrentState = SERVICE_START_PENDING; st.dwWaitHint = 15000;
@@ -892,6 +903,8 @@ static void WINAPI wp_svc_main(DWORD argc, LPWSTR *argv) {
     upd_cleanup_old();                                     /* хвосты прошлого самообновления службы (.old/.new) */
 
     next_upd = (long long)time(NULL) + 120;
+    wp_service_autostart_check();
+    next_as = (long long)time(NULL) + 30 * 60;
     for (;;) {
         HANDLE ev[2]; DWORD wr; long long now;
         ev[0] = g_svc_stop_event; ev[1] = g_svc_repair_event;
@@ -902,6 +915,7 @@ static void WINAPI wp_svc_main(DWORD argc, LPWSTR *argv) {
             wlog("workplace service: DHCP renew requested, adapters renewed=%d", n);
         }
         now = (long long)time(NULL);
+        if (now >= next_as) { wp_service_autostart_check(); next_as = now + 30 * 60; }
 #ifndef NO_SVC_SELFUPDATE
         /* Самообновление службы: раз в 6 часов проверяем update.json (с проверкой подписи манифеста и SHA-256), подменяем свой exe в
          * Program Files и завершаемся «аварийно» — SCM перезапускает службу по настроенным действиям восстановления. */
@@ -1051,13 +1065,30 @@ void workplace_manual_report(int stage, int fb, WpManualProgress cb, void *ud, W
     }
 }
 
-/* ------------------------------------------------------------ резервная автоматическая отправка из трея (когда службы нет или она не работает) */
+/* ------------------------------------------------------------ резервная автоматическая отправка из трея (когда службы нет или она не работает)
+ * Стартовый отчёт при временной ошибке (сразу после входа в Windows сеть или WMI часто ещё не готовы) повторяется с нарастающей паузой
+ * (1, 2, 5, 10, 15 мин), пока жив процесс трея: раньше он терялся до ближайшего ежедневного отчёта. Первые две попытки ждут готовности WMI,
+ * с третьей отправляется то, что удалось собрать. Остальные виды отчёта — одна попытка, как и раньше. Если за время ожидания служба
+ * запустилась, повторы прекращаются: дальше отчёты шлёт она. */
+#define WP_FB_TRIES 6
 static volatile LONG g_fb_busy;
 static DWORD WINAPI wp_fb_thread(LPVOID p) {
-    WpRunOpts o; WpRunResult r;
-    memset(&o, 0, sizeof o);
-    o.kind = (wp_kind_t)(INT_PTR)p; o.ctx = wp_is_admin() ? WPC_ADMIN : WPC_USER; o.allow_partial = 1;
-    wpr_run(&o, &r);
+    int kind = (int)(INT_PTR)p;
+    int tries = (kind == WPK_STARTUP) ? WP_FB_TRIES : 1;
+    for (int a = 0; a < tries; a++) {
+        WpRunOpts o; WpRunResult r; int wait, st;
+        memset(&o, 0, sizeof o);
+        o.kind = (wp_kind_t)kind; o.ctx = wp_is_admin() ? WPC_ADMIN : WPC_USER;
+        o.allow_partial = (kind != WPK_STARTUP) || a >= 2;
+        wpr_run(&o, &r);
+        if (r.result != WPR_TRANSIENT && r.result != WPR_COLLECT_FAIL && r.result != WPR_BUSY) break;   /* отправлен, выключен в настройках или постоянная ошибка */
+        if (a + 1 >= tries) { wlog("tray[%s]: отчёт не доставлен (%s), попытки исчерпаны", wpr_kind_name((wp_kind_t)kind), r.reason); break; }
+        wait = wp_backoff_sec(a + 1);
+        wlog("tray[%s]: отчёт не доставлен (%s), повтор через %d с (попытка %d из %d)", wpr_kind_name((wp_kind_t)kind), r.reason, wait, a + 2, tries);
+        Sleep((DWORD)wait * 1000);
+        st = workplace_service_state();
+        if (st == WPS_RUNNING || st == WPS_START_PENDING) { wlog("tray[%s]: служба запущена — повторы из трея прекращены", wpr_kind_name((wp_kind_t)kind)); break; }
+    }
     InterlockedExchange(&g_fb_busy, 0);
     return 0;
 }
@@ -1075,6 +1106,14 @@ int workplace_maybe_send_kind(int kind) {
 }
 int workplace_maybe_send(int force) { (void)force; return workplace_maybe_send_kind(WPK_STARTUP); }
 
+/* Служба когда-то уже ставилась на этот ПК? Машинное хранилище %ProgramData%\NSKPC\Settings создают только установка службы и сама служба
+ * (machine_init), а удаление службы (кнопка «Удалить службы», sc delete, --teardown) его оставляет. Значит, «службы нет, а хранилище есть» —
+ * службу сняли вручную, и автоматически возвращать её нельзя. Каталог %ProgramData%\NSKPC сам по себе ничего не доказывает: туда могут
+ * положить computer_info.json. */
+static int wp_service_was_installed(void) {
+    wchar_t p[MAX_PATH + 16];
+    return machine_subdir(L"Settings", p, MAX_PATH) && GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
 /* ------------------------------------------------------------------------------------------------------------
  * Первый запуск: установка службы.
  * - Если процесс уже администратор (например, запущен из инструмента развёртывания, через RMM/GPO или вручную «Запуск от
@@ -1086,7 +1125,11 @@ int workplace_maybe_send(int force) { (void)force; return workplace_maybe_send_k
  *   администратора. Пароль программе не известен и не нужен.
  * - allow_prompt=0 для тихих/фоновых запусков (автозагрузка, --tray, --after-update) — не беспокоим диалогом. */
 void workplace_first_run_setup(int allow_prompt) {
-    if (workplace_tasks_installed()) return;
+    if (workplace_service_state() != WPS_NONE) return;      /* служба есть (в любом состоянии) или состояние определить не удалось — ничего не делаем */
+    if (wp_service_was_installed()) {                       /* ни молчаливая установка от администратора, ни диалог согласия */
+        wlog("first-run: службы нет, но раньше она устанавливалась (удалена вручную) — автоматическая установка отключена; вернуть её можно кнопкой в «Настройках» или запуском --setup");
+        return;
+    }
     if (wp_is_admin()) { wp_service_install(); return; }
     if (!allow_prompt) return;
     wchar_t mark[MAX_PATH + 64]; data_dir(mark, MAX_PATH); wcscat(mark, L"service_setup_asked.dat");
@@ -1107,6 +1150,7 @@ int workplace_setup_main(void) {
     if (!workplace_identified()) { wlog("workplace setup: computer_info.json не найден/не заполнен — служба не ставится"); return 2; }
     int ok = wp_service_install();
     wlog("workplace setup: служба %s", ok ? "установлена и запущена" : "ошибка установки/запуска");
+    { int as = app_autostart_ensure(); if (as == 2) wlog("workplace setup: создана запись автозапуска значка в трее для всех пользователей"); else if (as == 0) wlog("workplace setup: запись автозапуска значка в трее не создана (exe на сетевом пути или нет доступа к реестру)"); }
     return ok ? 0 : 3;
 }
 
